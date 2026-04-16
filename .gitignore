@@ -218,6 +218,31 @@ rcf/
 AppPackages/
 BundleArtifacts/
 Package.StoreAssociation.xml
+
+# RetroInfer local experiment artifacts
+benchmark/**/results/
+benchmark/**/pred/
+benchmark/**/pred_e/
+benchmark/**/logs/
+throughput_eval/results/
+*.out
+*.pt
+*.pth
+*.ckpt
+
+# Local model path mappings and caches
+meta-llama/
+models/
+hf_cache/
+
+# Python and build caches
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+library/retroinfer/build/
+library/retroinfer/*.egg-info/
 _pkginfo.txt
 *.appx
 *.appxbundle

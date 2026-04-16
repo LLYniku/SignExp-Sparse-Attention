@@ -226,7 +226,7 @@ class LLM:
             input_ids (torch.tensor): The input of LLM.
             attention_masks (torch.tensor): The attention masks of LLM.
             max_new_length (int): The maximum length of generated sequences.
-            attn_config (dict): The deoding attention configuration.
+            attn_config (dict): The decoding attention configuration.
             do_sample, temperature, top_p, top_k, ignore_eos: The sampling parameters.
             prefill_bsz (int): The batch size for prefill.
             prefill_method (str): The method for prefill, support full and xattn.

@@ -1,6 +1,5 @@
 import os
 import sys
-from datasets import load_dataset
 import torch
 import json
 from tqdm import tqdm
@@ -14,6 +13,8 @@ from model_hub import LlamaModel, QwenModel, add_model_args
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 from config import add_config_args, generate_config
+
+LOCAL_LONGBENCH_ROOT = os.environ.get("LONGBENCH_LOCAL_ROOT", "/workspace/datasets/longbench/data")
 
 
 model2path = json.load(open("config/model2path.json", "r"))
@@ -95,7 +96,29 @@ def seed_everything(seed):
     torch.cuda.manual_seed_all(seed)
 
 
+def load_local_dataset(dataset_name):
+    data_path = os.path.join(LOCAL_LONGBENCH_ROOT, f"{dataset_name}.jsonl")
+    if not os.path.exists(data_path):
+        return None
+
+    data = []
+    with open(data_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            data.append(json.loads(line))
+
+    print(f"Loaded local dataset: {data_path} ({len(data)} examples)")
+    return data
+
+
 def load_model(model_path, max_len, dtype, device):
+    if not os.path.isabs(model_path):
+        local_model_path = os.path.join(PROJECT_ROOT, model_path)
+        if os.path.exists(local_model_path):
+            model_path = local_model_path
+
     if 'Llama' in model_path:
         llm = LlamaModel(model_path,
             max_length=max_len,
@@ -146,14 +169,21 @@ if __name__ == '__main__':
     for dataset in datasets:
         print(f"Predict {dataset}")
         if args.e:
-            data = load_dataset('THUDM/LongBench', f"{dataset}_e", split='test', trust_remote_code=True)
+            local_dataset_name = f"{dataset}_e"
+            data = load_local_dataset(local_dataset_name)
+            if data is None:
+                from datasets import load_dataset
+                data = load_dataset('THUDM/LongBench', local_dataset_name, split='test', trust_remote_code=True)
 
             prefix = f"results/pred_e/{model_name}/{attn_type}"
             if not os.path.exists(prefix):
                 os.makedirs(prefix)
             out_path = f"{prefix}/{dataset}.jsonl"
         else:
-            data = load_dataset('THUDM/LongBench', dataset, split='test', trust_remote_code=True)
+            data = load_local_dataset(dataset)
+            if data is None:
+                from datasets import load_dataset
+                data = load_dataset('THUDM/LongBench', dataset, split='test', trust_remote_code=True)
 
             prefix = f"results/pred/{model_name}/{attn_type}"
             if not os.path.exists(prefix):
