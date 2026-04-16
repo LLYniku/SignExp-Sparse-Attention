@@ -253,14 +253,34 @@ class LLM:
 
         print("Allocate GPU buffers and CPU pin memory ...")
         self.init_kv_cache(valid_start, attn_config)
+        self.last_budget_summary = None
+        budget_context = getattr(self, "budget_context", None)
+        if (
+            self.attention_type == "RetroInfer"
+            and budget_context is not None
+            and hasattr(self.kv_cache, "configure_budget_logging")
+        ):
+            self.kv_cache.configure_budget_logging(
+                output_root=budget_context["output_root"],
+                dataset=budget_context["dataset"],
+                model_name=budget_context["model_name"],
+                attn_type=budget_context["attn_type"],
+                sample_id=budget_context["sample_id"],
+                prompt_tokens=budget_context["prompt_tokens"],
+                max_new_tokens=max_new_length,
+                extra=budget_context.get("extra"),
+            )
 
         outputs = self.inference(
             inputs_ids, 
             do_sample=do_sample, 
             temperature=temperature, 
             top_p=top_p, 
-            top_k=top_k, 
+            top_k=top_k,
             ignore_eos=ignore_eos
         )
+
+        if hasattr(self.kv_cache, "finalize_budget_logging"):
+            self.last_budget_summary = self.kv_cache.finalize_budget_logging()
 
         return outputs

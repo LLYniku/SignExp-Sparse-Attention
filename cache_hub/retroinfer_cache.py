@@ -2,6 +2,7 @@ import math
 import torch
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
+from budget_recorder import RetroSampleBudgetRecorder
 
 from .cache import KV_Cache
 from .kmeans import segment_k_means
@@ -334,6 +335,41 @@ class retroinfer_cache(KV_Cache):
         
         # set decoding attention function
         self.attn_func = self.dense_attention
+        self.budget_recorder = None
+        self.current_decode_step = -1
+
+
+    def configure_budget_logging(
+        self,
+        *,
+        output_root: str,
+        dataset: str,
+        model_name: str,
+        attn_type: str,
+        sample_id: int,
+        prompt_tokens: int,
+        max_new_tokens: int,
+        extra: dict | None = None,
+    ):
+        self.budget_recorder = RetroSampleBudgetRecorder(
+            output_root=output_root,
+            dataset=dataset,
+            model_name=model_name,
+            attn_type=attn_type,
+            sample_id=sample_id,
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            extra={} if extra is None else dict(extra),
+        )
+        self.current_decode_step = -1
+
+
+    def finalize_budget_logging(self):
+        if self.budget_recorder is None:
+            return None
+        summary = self.budget_recorder.finalize()
+        self.budget_recorder = None
+        return summary
     
 
     def pre_allocate_decision(self):
@@ -759,6 +795,9 @@ class retroinfer_cache(KV_Cache):
             layer_idx: layer index
             static_len: valid length of steady zone
         """
+        if layer_idx == 0:
+            self.current_decode_step += 1
+
         self.static_len_tensor.fill_(static_len)
 
         # Softmax(QC^T) -> [batch_size*group_num, group_size, n_centroids]
@@ -802,6 +841,35 @@ class retroinfer_cache(KV_Cache):
             self.valid_lengths, self.batch_groups, self.static_stride, self.list_stride, self.cache_stride, self.execution_stride, 
             self.buffer_size, self.static_len_tensor
         )
+
+        if self.budget_recorder is not None:
+            exact_group_counts = self.valid_lengths.detach().to("cpu", non_blocking=False).tolist()
+            exact_head_counts = []
+            for count in exact_group_counts:
+                exact_head_counts.extend([int(count)] * self.group_size)
+
+            if self.es_cluster_num > 0:
+                est_group_counts = (
+                    self.es_cluster_size.view(self.batch_groups, self.es_cluster_num)
+                    .sum(dim=-1)
+                    .detach()
+                    .to(torch.int32)
+                    .to("cpu", non_blocking=False)
+                    .tolist()
+                )
+            else:
+                est_group_counts = [0 for _ in range(self.batch_groups)]
+            est_head_counts = []
+            for count in est_group_counts:
+                est_head_counts.extend([int(count)] * self.group_size)
+
+            self.budget_recorder.record(
+                decode_step=self.current_decode_step,
+                layer_idx=layer_idx,
+                static_len=int(static_len),
+                exact_head_counts=exact_head_counts,
+                estimated_head_counts=est_head_counts,
+            )
 
         # attention for retrieve zone and steady zone, merge the estimation zone results at the same time
         attn_out = weighted_flash_decoding(

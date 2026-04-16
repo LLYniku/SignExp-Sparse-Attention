@@ -32,6 +32,10 @@ def parse_args(args=None):
     parser.add_argument('--e', action='store_true', help="Evaluate on LongBench-E")
     parser.add_argument('--task', type=str, required=True, help="task name. work when --e is false")
     parser.add_argument("--num_examples", type=int, default=-1, help="num of example to evaluate. -1 for all.")
+    parser.add_argument("--extract_budget_stats", action="store_true",
+                        help="Extract per-sample exact and estimated token budgets from the original RetroInfer implementation.")
+    parser.add_argument("--budget_stats_dir", type=str, default="results/budget",
+                        help="Output root for per-sample budget extraction.")
 
     parser = add_model_args(parser)
     parser = add_config_args(parser)
@@ -39,8 +43,8 @@ def parse_args(args=None):
     return parser.parse_args(args)
 
 
-def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, args):
-    for json_obj in tqdm(data):
+def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, args, dataset_name):
+    for sample_id, json_obj in enumerate(tqdm(data)):
         prompt = prompt_format.format(**json_obj)
 
         inputs = llm.tokenizer([prompt], return_tensors="pt", padding=True)
@@ -54,6 +58,22 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             retrieval_budget=args.retrieval_budget,
             estimation_budget=args.estimation_budget,
         )
+
+        llm.budget_context = None
+        if args.extract_budget_stats and attn_type == "RetroInfer":
+            llm.budget_context = {
+                "output_root": os.path.join(args.budget_stats_dir, model_name, dataset_name, attn_type),
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "attn_type": attn_type,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
+                "extra": {
+                    "answers": json_obj.get("answers"),
+                    "length": json_obj.get("length"),
+                    "all_classes": json_obj.get("all_classes"),
+                },
+            }
 
         out = llm.generate(
             attention_type=attn_type,
@@ -78,7 +98,9 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "pred": pred, 
                     "answers": json_obj["answers"], 
                     "all_classes": json_obj["all_classes"], 
-                    "length": json_obj["length"]
+                    "length": json_obj["length"],
+                    "sample_id": sample_id,
+                    "budget_summary": llm.last_budget_summary if args.extract_budget_stats else None,
                 }, 
                 f, 
                 ensure_ascii=False
@@ -148,6 +170,8 @@ if __name__ == '__main__':
     model_name = args.model
     device = args.device
     dtype = torch.float16 if args.dtype=='fp16' else torch.bfloat16
+    if args.extract_budget_stats:
+        args.use_cuda_graph = False
 
     max_length = model2maxlen[model_name]
     model_path = model2path[model_name]
@@ -203,4 +227,5 @@ if __name__ == '__main__':
             model_name,
             out_path,
             args,
+            dataset,
         )
