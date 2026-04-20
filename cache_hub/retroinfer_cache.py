@@ -848,6 +848,17 @@ class retroinfer_cache(KV_Cache):
             for count in exact_group_counts:
                 exact_head_counts.extend([int(count)] * self.group_size)
 
+            retrieval_cluster_ids = self.cI[:, :self.nprobe].detach().to(torch.int64)
+            retrieval_cluster_sizes = (
+                self.cluster_size[layer_idx]
+                .gather(1, retrieval_cluster_ids)
+                .detach()
+                .to(torch.int32)
+                .to("cpu", non_blocking=False)
+                .tolist()
+            )
+            retrieval_cluster_ids = retrieval_cluster_ids.to("cpu", non_blocking=False).tolist()
+
             if self.es_cluster_num > 0:
                 est_group_counts = (
                     self.es_cluster_size.view(self.batch_groups, self.es_cluster_num)
@@ -863,12 +874,28 @@ class retroinfer_cache(KV_Cache):
             for count in est_group_counts:
                 est_head_counts.extend([int(count)] * self.group_size)
 
+            all_cluster_sizes = None
+            if self.current_decode_step == 0:
+                all_cluster_sizes = (
+                    self.cluster_size[layer_idx]
+                    .detach()
+                    .to(torch.int32)
+                    .to("cpu", non_blocking=False)
+                    .tolist()
+                )
+
             self.budget_recorder.record(
                 decode_step=self.current_decode_step,
                 layer_idx=layer_idx,
                 static_len=int(static_len),
                 exact_head_counts=exact_head_counts,
                 estimated_head_counts=est_head_counts,
+                all_cluster_sizes_by_group=all_cluster_sizes,
+                retrieval_cluster_ids_by_group=retrieval_cluster_ids,
+                retrieval_cluster_sizes_by_group=retrieval_cluster_sizes,
+                group_size=self.group_size,
+                nprobe=self.nprobe,
+                es_cluster_num=self.es_cluster_num,
             )
 
         # attention for retrieve zone and steady zone, merge the estimation zone results at the same time

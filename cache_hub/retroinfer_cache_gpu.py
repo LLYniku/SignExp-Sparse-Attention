@@ -2,6 +2,7 @@ import math
 import torch
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_vectors, reorganize_vectors, gather_copy_cluster_and_concat_fuse, batch_gemm_softmax
+from budget_recorder import RetroSampleBudgetRecorder
 
 from .cache import KV_Cache
 from .kmeans import segment_k_means
@@ -268,6 +269,8 @@ class retroinfer_cache_gpu(KV_Cache):
         
         self.index_built = False
         self.attn_func = self.dense_attention
+        self.budget_recorder = None
+        self.current_decode_step = -1
     
 
     def pre_allocate_decision(self):
@@ -390,6 +393,39 @@ class retroinfer_cache_gpu(KV_Cache):
                 self.cluster_size[ldx] = self.cluster_size[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
                 self.cluster_size_cumsum[ldx] = self.cluster_size_cumsum[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
             self.allocate_computation_buffer()
+
+
+    def configure_budget_logging(
+        self,
+        *,
+        output_root: str,
+        dataset: str,
+        model_name: str,
+        attn_type: str,
+        sample_id: int,
+        prompt_tokens: int,
+        max_new_tokens: int,
+        extra: dict | None = None,
+    ):
+        self.budget_recorder = RetroSampleBudgetRecorder(
+            output_root=output_root,
+            dataset=dataset,
+            model_name=model_name,
+            attn_type=attn_type,
+            sample_id=sample_id,
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            extra={} if extra is None else dict(extra),
+        )
+        self.current_decode_step = -1
+
+
+    def finalize_budget_logging(self):
+        if self.budget_recorder is None:
+            return None
+        summary = self.budget_recorder.finalize()
+        self.budget_recorder = None
+        return summary
     
 
     def prefill_update_kv_cache(self, query_states, key_states, value_states, layer_idx, start_bdx): 
@@ -683,6 +719,9 @@ class retroinfer_cache_gpu(KV_Cache):
             layer_idx: layer index
             static_len: valid length of steady zone
         """
+        if layer_idx == 0:
+            self.current_decode_step += 1
+
         # append newly generated token to the steady zone
         self.steady_zone_keys[layer_idx][:, :, static_len-1, :] = self.new_key_states[:, 0, :, :]
         self.steady_zone_values[layer_idx][:, :, static_len-1, :] = self.new_value_states[:, 0, :, :]
@@ -727,6 +766,78 @@ class retroinfer_cache_gpu(KV_Cache):
             self.batch_groups, self.static_stride, self.list_stride, self.execution_stride, 
             self.nprobe, self.nprobe_tensor, self.static_len_tensor
         )
+
+        if self.budget_recorder is not None:
+            exact_group_counts = self.valid_lengths.detach().to("cpu", non_blocking=False).tolist()
+            exact_head_counts = []
+            for count in exact_group_counts:
+                exact_head_counts.extend([int(count)] * self.group_size)
+
+            retrieval_cluster_ids = self.cI[:, :self.nprobe].detach().to(torch.int64)
+            retrieval_cluster_sizes = (
+                self.cluster_size[layer_idx]
+                .gather(1, retrieval_cluster_ids)
+                .detach()
+                .to(torch.int32)
+                .to("cpu", non_blocking=False)
+                .tolist()
+            )
+            retrieval_cluster_ids = retrieval_cluster_ids.to("cpu", non_blocking=False).tolist()
+
+            if self.es_cluster_num > 0:
+                estimation_cluster_ids = self.cI[
+                    :, self.nprobe:self.nprobe + self.es_cluster_num
+                ].detach().to(torch.int64)
+                estimation_cluster_sizes = (
+                    self.cluster_size[layer_idx]
+                    .gather(1, estimation_cluster_ids)
+                    .detach()
+                    .to(torch.int32)
+                    .to("cpu", non_blocking=False)
+                    .tolist()
+                )
+                estimation_cluster_ids = estimation_cluster_ids.to("cpu", non_blocking=False).tolist()
+                est_group_counts = (
+                    self.es_cluster_size.view(self.batch_groups, self.es_cluster_num)
+                    .sum(dim=-1)
+                    .detach()
+                    .to(torch.int32)
+                    .to("cpu", non_blocking=False)
+                    .tolist()
+                )
+            else:
+                estimation_cluster_ids = [[] for _ in range(self.batch_groups)]
+                estimation_cluster_sizes = [[] for _ in range(self.batch_groups)]
+                est_group_counts = [0 for _ in range(self.batch_groups)]
+            est_head_counts = []
+            for count in est_group_counts:
+                est_head_counts.extend([int(count)] * self.group_size)
+
+            all_cluster_sizes = None
+            if self.current_decode_step == 1:
+                all_cluster_sizes = (
+                    self.cluster_size[layer_idx]
+                    .detach()
+                    .to(torch.int32)
+                    .to("cpu", non_blocking=False)
+                    .tolist()
+                )
+
+            self.budget_recorder.record(
+                decode_step=self.current_decode_step,
+                layer_idx=layer_idx,
+                static_len=int(static_len),
+                exact_head_counts=exact_head_counts,
+                estimated_head_counts=est_head_counts,
+                all_cluster_sizes_by_group=all_cluster_sizes,
+                retrieval_cluster_ids_by_group=retrieval_cluster_ids,
+                retrieval_cluster_sizes_by_group=retrieval_cluster_sizes,
+                estimation_cluster_ids_by_group=estimation_cluster_ids,
+                estimation_cluster_sizes_by_group=estimation_cluster_sizes,
+                group_size=self.group_size,
+                nprobe=self.nprobe,
+                es_cluster_num=self.es_cluster_num,
+            )
         
         # flash attention for retrieve and steady zone, merge the estimation zone results at the same time
         attn_out = weighted_flash_decoding(
