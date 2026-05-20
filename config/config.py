@@ -5,12 +5,45 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
-                        choices=["Full_Flash_Attn", "RetroInfer"], help="Attention method")
+                        choices=[
+                            "Full_Flash_Attn",
+                            "RetroInfer",
+                            "SignExpGlobalNoStatic",
+                            "SignExpGlobalNoStaticOptimized",
+                            "SignExpGlobalSteadyOptimized",
+                            "SignExpGlobalSink4CompOptimized",
+                            "SignExpGlobalSink4CompLayerMaxSharedOptimized",
+                            "SignExpGlobalSink4CompPerHeadOptimized",
+                            "SignExpGlobalSteady64ExtraToRetrievalOptimized",
+                            "SignExpGlobalSink4CompExtraToRetrievalOptimized",
+                            "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
+                            "QuestNativeLikeLastPage",
+                            "ExactTopKOptimized",
+                            "ExactTopKSink4CompOptimized",
+                            "SharedExactTopKSink4CompOptimized",
+                            "ExactTopKLayerMaxSharedSink4CompOptimized",
+                        ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
     parser.add_argument("--cache_ratio", type=float, default=0.0, help="Cache ratio for RetroInfer")
     parser.add_argument("--use_cuda_graph", action='store_true', help="Use CUDA graph for inference")
     parser.add_argument("--gpu_only", action='store_true', help="Whether to use GPU-only mode for RetroInfer")
+    parser.add_argument("--force_sparse_short_input", action='store_true',
+                        help="Force RetroInfer to build index for short prompts instead of falling back to full attention.")
+    parser.add_argument("--signexp_keep_bits", type=int, default=2,
+                        help="Number of high FP16 bits kept for SignExpGlobal key approximation.")
+    parser.add_argument("--signexp_gen_keep", type=int, default=1024,
+                        help="Generated tokens forced visible in native SignExpGlobalNoStatic decode.")
+    parser.add_argument("--signexp_layer_step_log", action="store_true",
+                        help="Write native SignExpGlobalNoStatic per-layer per-step visible-token logs.")
+    parser.add_argument("--signexp_layer_step_log_dir", type=str, default="results/signexp_layer_step_logs",
+                        help="Output directory for native SignExpGlobalNoStatic visible-token logs.")
+    parser.add_argument("--quest_chunk_size", type=int, default=16,
+                        help="Page/chunk size for native QuestNativeLikeLastPage.")
+    parser.add_argument("--quest_gen_keep", type=int, default=1024,
+                        help="Generated tokens forced visible for native QuestNativeLikeLastPage.")
+    parser.add_argument("--retro_default_budget_match", action="store_true",
+                        help="Use RetroInfer default/offload full-fallback and dynamic visible-token budget for native sparse methods.")
     return parser
 
 
@@ -35,7 +68,10 @@ def get_numa_node_core_count(node_id=0):
 def generate_config(
     model_name, context_len, attn_type, 
     retrieval_budget=0.018, estimation_budget=0.232, cache_ratio=0.0,
-    use_cuda_graph=False, gpu_only=False
+    use_cuda_graph=False, gpu_only=False, force_sparse_short_input=False,
+    signexp_keep_bits=2, signexp_gen_keep=1024,
+    quest_chunk_size=16, quest_gen_keep=1024,
+    retro_default_budget_match=False,
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -65,6 +101,89 @@ def generate_config(
             _config[attn_type]['buffer_cluster_num'] = 150
         _config[attn_type]['use_cuda_graph'] = use_cuda_graph
         _config[attn_type]['gpu_only'] = gpu_only
+        _config[attn_type]['force_sparse_short_input'] = force_sparse_short_input
+    elif attn_type in (
+        "SignExpGlobalNoStatic",
+        "SignExpGlobalNoStaticOptimized",
+        "SignExpGlobalSteadyOptimized",
+        "SignExpGlobalSink4CompOptimized",
+        "SignExpGlobalSink4CompLayerMaxSharedOptimized",
+        "SignExpGlobalSink4CompPerHeadOptimized",
+        "SignExpGlobalSteady64ExtraToRetrievalOptimized",
+        "SignExpGlobalSink4CompExtraToRetrievalOptimized",
+        "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
+    ):
+        preserve_mode = {
+            "SignExpGlobalNoStatic": "retro_no_static_gen",
+            "SignExpGlobalNoStaticOptimized": "retro_no_static_gen",
+            "SignExpGlobalSteadyOptimized": "retro_steady_gen",
+            "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
+            "SignExpGlobalSink4CompLayerMaxSharedOptimized": "retro_sink4_comp_gen",
+            "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
+            "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
+            "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
+            "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized": "retro_sink4_comp_perhead_extra_retrieval",
+        }[attn_type]
+        optimized = attn_type != "SignExpGlobalNoStatic"
+        extra_to_retrieval_types = {
+            "SignExpGlobalSteady64ExtraToRetrievalOptimized",
+            "SignExpGlobalSink4CompExtraToRetrievalOptimized",
+            "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
+        }
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "signexp_keep_bits": signexp_keep_bits,
+            "gen_keep": signexp_gen_keep,
+            "preserve_mode": preserve_mode,
+            "static_compensation": "retro_steady_prompt_static_count",
+            "optimized": optimized,
+            "precompute_signexp_key_cache": optimized,
+            "exact_impl": "compact" if optimized else "masked_full",
+            "shared_selection_rule": (
+                "layermax"
+                if attn_type == "SignExpGlobalSink4CompLayerMaxSharedOptimized"
+                else "rank_major_union"
+            ),
+            "retro_default_budget_match": bool(
+                retro_default_budget_match or attn_type in extra_to_retrieval_types
+            ),
+        }
+    elif attn_type == "QuestNativeLikeLastPage":
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "chunk_size": int(quest_chunk_size),
+            "gen_keep": int(quest_gen_keep),
+            "full_layers": 2,
+            "last_page": True,
+            "budget_rule": "64_equivalent_plus_retro_ratio_pages",
+            "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in (
+            "ExactTopKOptimized",
+            "ExactTopKSink4CompOptimized",
+            "SharedExactTopKSink4CompOptimized",
+            "ExactTopKLayerMaxSharedSink4CompOptimized",
+    ):
+        budget_reference = {
+            "ExactTopKOptimized": "Native SignExpGlobalNoStaticOptimized",
+            "ExactTopKSink4CompOptimized": "Native SignExpGlobalSink4CompOptimized",
+            "SharedExactTopKSink4CompOptimized": "Native SignExpGlobalSink4CompOptimized",
+            "ExactTopKLayerMaxSharedSink4CompOptimized": "Native SignExpGlobalSink4CompOptimized",
+        }[attn_type]
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "gen_keep": signexp_gen_keep,
+            "preserve_mode": "retro_sink4_comp_gen" if attn_type != "ExactTopKOptimized" else "retro_no_static_gen",
+            "budget_reference": budget_reference,
+            "prompt_budget_rule": (
+                "sink4_forced_plus_retro_retrieval_tokens_plus_retro_steady_static_count"
+                if attn_type != "ExactTopKOptimized"
+                else "retro_retrieval_tokens_plus_retro_steady_static_count"
+            ),
+            "shared_selection": attn_type == "SharedExactTopKSink4CompOptimized",
+            "shared_selection_rule": "layermax" if attn_type == "ExactTopKLayerMaxSharedSink4CompOptimized" else "rank_major_union",
+            "retro_default_budget_match": bool(retro_default_budget_match),
+        }
     
     if attn_type != "Full_Flash_Attn":
         print(_config[attn_type])

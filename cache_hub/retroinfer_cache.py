@@ -3,6 +3,9 @@ import torch
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
 from budget_recorder import RetroSampleBudgetRecorder
+from topk_overlap_recorder import NativeTopKOverlapRecorder
+from visible_audit_recorder import VisibleTokenAuditRecorder
+from selector_probe_recorder import NativeSelectorProbeRecorder
 
 from .cache import KV_Cache
 from .kmeans import segment_k_means
@@ -37,6 +40,7 @@ class retroinfer_cache(KV_Cache):
         cache_ratio: float,         # ratio of cache size to sequence length
         buffer_cluster_num: int,    # number of clusters in the buffer
         use_cuda_graph: bool,
+        force_sparse_short_input: bool,
         prefill_bsz: int,
         num_gpus: int,
         model_size: int
@@ -62,7 +66,12 @@ class retroinfer_cache(KV_Cache):
         self.UPDATE_SEGMENT = 1024   # update segment size
         self.UPDATE_CENTROIDS = max(round(self.UPDATE_SEGMENT/avg_cluster_size) // 8 * 8, 8)  # must be divisible by 8
         self.UPDATE_NPROBE = max(round(self.UPDATE_CENTROIDS * retrieval_budget), 1)  # update retrieve zone size per segment
-        self.UPDATE_ES = max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)  # update estimation zone size per segment
+        self.UPDATE_ES = (
+            0
+            if float(estimation_budget) <= 0
+            else max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)
+        )  # update estimation zone size per segment
+        self.force_sparse_short_input = force_sparse_short_input
 
         # whether to build index when prefilling, update index when decoding
         self.input_length = self.max_length - max_new_length
@@ -70,7 +79,7 @@ class retroinfer_cache(KV_Cache):
         assert actual_gen_len >= 0, f"Decoding generation length({actual_gen_len}) should be larger than or equal to 0"
         if self.input_length <= 0:
             raise ValueError(f"input length({self.input_length}) should be larger than 0")
-        elif self.input_length < self.static_pattern_total + self.UPDATE_SEGMENT:
+        elif self.input_length < self.static_pattern_total + self.UPDATE_SEGMENT and not self.force_sparse_short_input:
             # input length is too short, no need to build index during prefilling
             self.build_index_when_prefilling = False
             # update index when decoding, depends on whether input + output length exceed UPDATE_SEGMENT 
@@ -102,6 +111,8 @@ class retroinfer_cache(KV_Cache):
                 self.list_stride = self.input_length - self.static_pattern_total
                 self.n_centroids_new = 0
                 self.nprobe_new = 0
+        if self.force_sparse_short_input and self.input_length < self.static_pattern_total + self.UPDATE_SEGMENT:
+            print("Force sparse short input enabled: build index during prefilling for short prompt.")
 
         # steady zone keys & values
         self.steady_zone_keys = [
@@ -336,6 +347,10 @@ class retroinfer_cache(KV_Cache):
         # set decoding attention function
         self.attn_func = self.dense_attention
         self.budget_recorder = None
+        self.topk_overlap_recorder = None
+        self.selector_probe_recorder = None
+        self.visible_audit_recorder = None
+        self.visible_audit_clusters_by_layer = {}
         self.current_decode_step = -1
 
 
@@ -369,6 +384,133 @@ class retroinfer_cache(KV_Cache):
             return None
         summary = self.budget_recorder.finalize()
         self.budget_recorder = None
+        return summary
+
+
+    def configure_topk_overlap_logging(
+        self,
+        *,
+        output_root: str,
+        method_name: str,
+        dataset: str,
+        model_name: str,
+        sample_id: int,
+        prompt_tokens: int,
+        max_new_tokens: int,
+        gen_keep: int = 1024,
+        extra: dict | None = None,
+    ):
+        self.topk_overlap_recorder = NativeTopKOverlapRecorder(
+            output_root=output_root,
+            method_name=method_name,
+            dataset=dataset,
+            model_name=model_name,
+            sample_id=sample_id,
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            gen_keep=gen_keep,
+            extra={} if extra is None else dict(extra),
+        )
+
+
+    def finalize_topk_overlap_logging(self):
+        if self.topk_overlap_recorder is None:
+            return None
+        summary = self.topk_overlap_recorder.finalize()
+        self.topk_overlap_recorder = None
+        return summary
+
+
+    def configure_selector_probe_logging(
+        self,
+        *,
+        output_root: str,
+        method_name: str,
+        dataset: str,
+        model_name: str,
+        sample_id: int,
+        prompt_tokens: int,
+        max_new_tokens: int,
+        signexp_bits: list[int],
+        candidate_multipliers: list[float],
+        signexp_dtypes: list[str],
+        gen_keep: int = 1024,
+        selector_lut_compare: bool = False,
+        selector_lut_group_sizes: list[int] | None = None,
+        selector_lut_methods: list[str] | None = None,
+        selector_lut_timing_records: int = 64,
+        fixed_sink_keep: int = 0,
+        extra: dict | None = None,
+    ):
+        self.selector_probe_recorder = NativeSelectorProbeRecorder(
+            output_root=output_root,
+            method_name=method_name,
+            dataset=dataset,
+            model_name=model_name,
+            sample_id=sample_id,
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            signexp_bits=list(signexp_bits),
+            candidate_multipliers=list(candidate_multipliers),
+            signexp_dtypes=list(signexp_dtypes),
+            gen_keep=gen_keep,
+            selector_lut_compare=bool(selector_lut_compare),
+            selector_lut_group_sizes=(
+                [4, 8] if selector_lut_group_sizes is None else list(selector_lut_group_sizes)
+            ),
+            selector_lut_methods=(
+                ["direct_ternary", "as"] if selector_lut_methods is None else list(selector_lut_methods)
+            ),
+            selector_lut_timing_records=int(selector_lut_timing_records),
+            fixed_sink_keep=int(fixed_sink_keep),
+            extra={} if extra is None else dict(extra),
+        )
+
+
+    def finalize_selector_probe_logging(self):
+        if self.selector_probe_recorder is None:
+            return None
+        summary = self.selector_probe_recorder.finalize()
+        self.selector_probe_recorder = None
+        return summary
+
+
+    def configure_visible_audit_logging(
+        self,
+        *,
+        output_root: str,
+        method_name: str,
+        dataset: str,
+        model_name: str,
+        sample_id: int,
+        prompt_tokens: int,
+        max_new_tokens: int,
+        target_steps: list[int],
+        extra: dict | None = None,
+        store_token_details: bool = True,
+    ):
+        self.visible_audit_recorder = VisibleTokenAuditRecorder(
+            output_root=output_root,
+            method_name=method_name,
+            dataset=dataset,
+            model_name=model_name,
+            sample_id=sample_id,
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            target_steps=target_steps,
+            extra={} if extra is None else dict(extra),
+            store_token_details=store_token_details,
+        )
+        self.visible_audit_clusters_by_layer = {}
+        self.current_decode_step = -1
+
+
+    def finalize_visible_audit_logging(self):
+        if self.visible_audit_recorder is None:
+            return None
+        summary = self.visible_audit_recorder.finalize()
+        self.visible_audit_recorder = None
+        self.visible_audit_clusters_by_layer = {}
         return summary
     
 
@@ -595,6 +737,14 @@ class retroinfer_cache(KV_Cache):
             # cluster results will be used to organize the offload KV cache
             self.cluster_size_cpu = _cluster_size.cpu().contiguous()    # (bsz*group_num, n_centroids)
             self.clusters_cpu = _clusters.cpu().contiguous()            # (bsz*group_num, n_centroids, max_cluster_size)
+            if self.visible_audit_recorder is not None:
+                abs_clusters = self.clusters_cpu.to(torch.int64).clone()
+                for local_bdx in range(bsz):
+                    abs_base = int(self.valid_start_list[start_bdx + local_bdx]) + int(self.static_pattern_start)
+                    g_start = local_bdx * self.kv_head
+                    g_end = g_start + self.kv_head
+                    abs_clusters[g_start:g_end] += abs_base
+                self.visible_audit_clusters_by_layer[int(layer_idx)] = abs_clusters
         else:   # do not build index during prefilling
             assert valid_start == 0, f"Requests in the same batch should have the same length."
             end_bdx = start_bdx + bsz
@@ -898,6 +1048,25 @@ class retroinfer_cache(KV_Cache):
                 es_cluster_num=self.es_cluster_num,
             )
 
+        if self.topk_overlap_recorder is not None:
+            self._record_topk_overlap_sparse_native(
+                queries=queries,
+                layer_idx=layer_idx,
+                static_len=int(static_len),
+            )
+        if self.selector_probe_recorder is not None:
+            self._record_selector_probe_sparse_native(
+                queries=queries,
+                layer_idx=layer_idx,
+                static_len=int(static_len),
+            )
+        if self.visible_audit_recorder is not None:
+            self._record_visible_audit_sparse_native(
+                queries=queries,
+                layer_idx=layer_idx,
+                static_len=int(static_len),
+            )
+
         # attention for retrieve zone and steady zone, merge the estimation zone results at the same time
         attn_out = weighted_flash_decoding(
             queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
@@ -921,6 +1090,285 @@ class retroinfer_cache(KV_Cache):
         )
         
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
+
+
+    def _record_topk_overlap_sparse_native(self, queries, layer_idx, static_len):
+        if self.topk_overlap_recorder is None:
+            return
+        if self.list_stride < 0:
+            return
+
+        with torch.no_grad():
+            device = queries.device
+            query_by_group = queries.view(
+                self.batch_groups, 1, self.group_size, self.head_dim
+            )[:, 0, :, :].to(torch.float32)
+            cluster_sizes = self.cluster_size[layer_idx].detach().to(torch.int64)
+            cluster_offsets = torch.cumsum(cluster_sizes, dim=-1) - cluster_sizes
+            retrieval_cluster_ids = self.cI[:, :self.nprobe].detach().to(torch.int64)
+            static_len = int(static_len)
+            base_static = int(self.static_pattern_start + self.static_pattern_end)
+            generated_count = max(0, static_len - base_static)
+            generated_count = min(generated_count, int(self.topk_overlap_recorder.gen_keep))
+
+            for group_idx in range(self.batch_groups):
+                batch_idx = group_idx // self.kv_head
+                kv_head_idx = group_idx % self.kv_head
+                steady_keys = self.steady_zone_keys[layer_idx][
+                    batch_idx, kv_head_idx, :static_len, :
+                ].to(device=device, dtype=torch.float32, non_blocking=True)
+                if self.list_stride > 0:
+                    list_keys = self.list_keys[layer_idx][
+                        batch_idx, kv_head_idx, :self.list_stride, :
+                    ].to(device=device, dtype=torch.float32, non_blocking=True)
+                    candidate_keys = torch.cat([steady_keys, list_keys], dim=0)
+                else:
+                    candidate_keys = steady_keys
+                candidate_len = int(candidate_keys.shape[0])
+                if candidate_len == 0:
+                    continue
+
+                selected_mask_one = torch.zeros(candidate_len, dtype=torch.bool, device=device)
+                selected_mask_one[:static_len] = True
+                group_cluster_ids = retrieval_cluster_ids[group_idx]
+                for cluster_id_tensor in group_cluster_ids:
+                    cluster_id = int(cluster_id_tensor.item())
+                    if cluster_id < 0:
+                        continue
+                    cluster_size = int(cluster_sizes[group_idx, cluster_id].item())
+                    if cluster_size <= 0:
+                        continue
+                    cluster_offset = int(cluster_offsets[group_idx, cluster_id].item())
+                    start = static_len + cluster_offset
+                    end = min(start + cluster_size, candidate_len)
+                    if start < candidate_len:
+                        selected_mask_one[start:end] = True
+
+                gen_mask = torch.zeros(candidate_len, dtype=torch.bool, device=device)
+                if generated_count > 0:
+                    gen_start = max(base_static, static_len - generated_count)
+                    gen_mask[gen_start:static_len] = True
+                prompt_candidate_mask = torch.ones(candidate_len, dtype=torch.bool, device=device)
+                prompt_candidate_mask[gen_mask] = False
+
+                scores = torch.matmul(
+                    query_by_group[group_idx],
+                    candidate_keys.transpose(0, 1),
+                ) * self.RSQRT_DIM
+                selected_mask = selected_mask_one.unsqueeze(0).expand(self.group_size, -1)
+                self.topk_overlap_recorder.record_scores(
+                    decode_step=self.current_decode_step,
+                    layer_idx=layer_idx,
+                    scores=scores,
+                    selected_mask=selected_mask,
+                    prompt_candidate_mask=prompt_candidate_mask,
+                    gen_mask=gen_mask,
+                )
+
+
+    def _record_selector_probe_sparse_native(self, queries, layer_idx, static_len):
+        if self.selector_probe_recorder is None:
+            return
+        if self.list_stride < 0:
+            return
+
+        with torch.no_grad():
+            device = queries.device
+            query_by_group = queries.view(
+                self.batch_groups, 1, self.group_size, self.head_dim
+            )[:, 0, :, :].to(torch.float32)
+            cluster_sizes = self.cluster_size[layer_idx].detach().to(torch.int64)
+            cluster_offsets = torch.cumsum(cluster_sizes, dim=-1) - cluster_sizes
+            retrieval_cluster_ids = self.cI[:, :self.nprobe].detach().to(torch.int64)
+            static_len = int(static_len)
+            base_static = int(self.static_pattern_start + self.static_pattern_end)
+            generated_count = max(0, static_len - base_static)
+            generated_count = min(generated_count, int(self.selector_probe_recorder.gen_keep))
+
+            for group_idx in range(self.batch_groups):
+                batch_idx = group_idx // self.kv_head
+                kv_head_idx = group_idx % self.kv_head
+                steady_keys = self.steady_zone_keys[layer_idx][
+                    batch_idx, kv_head_idx, :static_len, :
+                ].to(device=device, dtype=torch.float32, non_blocking=True)
+                if self.list_stride > 0:
+                    list_keys = self.list_keys[layer_idx][
+                        batch_idx, kv_head_idx, :self.list_stride, :
+                    ].to(device=device, dtype=torch.float32, non_blocking=True)
+                    candidate_keys = torch.cat([steady_keys, list_keys], dim=0)
+                else:
+                    candidate_keys = steady_keys
+                candidate_len = int(candidate_keys.shape[0])
+                if candidate_len == 0:
+                    continue
+
+                selected_mask_one = torch.zeros(candidate_len, dtype=torch.bool, device=device)
+                selected_mask_one[:static_len] = True
+                group_cluster_ids = retrieval_cluster_ids[group_idx]
+                for cluster_id_tensor in group_cluster_ids:
+                    cluster_id = int(cluster_id_tensor.item())
+                    if cluster_id < 0:
+                        continue
+                    cluster_size = int(cluster_sizes[group_idx, cluster_id].item())
+                    if cluster_size <= 0:
+                        continue
+                    cluster_offset = int(cluster_offsets[group_idx, cluster_id].item())
+                    start = static_len + cluster_offset
+                    end = min(start + cluster_size, candidate_len)
+                    if start < candidate_len:
+                        selected_mask_one[start:end] = True
+
+                gen_mask = torch.zeros(candidate_len, dtype=torch.bool, device=device)
+                if generated_count > 0:
+                    gen_start = max(base_static, static_len - generated_count)
+                    gen_mask[gen_start:static_len] = True
+                prompt_candidate_mask = torch.ones(candidate_len, dtype=torch.bool, device=device)
+                prompt_candidate_mask[gen_mask] = False
+
+                exact_scores = torch.matmul(
+                    query_by_group[group_idx],
+                    candidate_keys.transpose(0, 1),
+                ) * self.RSQRT_DIM
+                reference_mask = selected_mask_one.unsqueeze(0).expand(self.group_size, -1)
+                head_offset = int(kv_head_idx) * int(self.group_size)
+                self.selector_probe_recorder.record_scores(
+                    decode_step=self.current_decode_step,
+                    layer_idx=layer_idx,
+                    exact_scores=exact_scores,
+                    query=query_by_group[group_idx],
+                    candidate_keys=candidate_keys,
+                    reference_mask=reference_mask,
+                    prompt_candidate_mask=prompt_candidate_mask,
+                    gen_mask=gen_mask,
+                    head_offset=head_offset,
+                )
+
+
+    def _static_token_id_and_type(self, pos: int, static_len: int) -> tuple[int, str]:
+        prompt_len = int(self.visible_audit_recorder.prompt_tokens)
+        sink_len = int(self.static_pattern_start)
+        tail_len = int(self.static_pattern_end)
+        base_static = sink_len + tail_len
+        if pos < sink_len:
+            return int(pos), "sink"
+        if pos < base_static:
+            tail_start = max(sink_len, prompt_len - tail_len)
+            return int(tail_start + (pos - sink_len)), "end"
+        return int(prompt_len + (pos - base_static)), "generated"
+
+
+    def _record_visible_audit_sparse_native(self, queries, layer_idx, static_len):
+        recorder = self.visible_audit_recorder
+        if recorder is None or not recorder.wants_step(self.current_decode_step):
+            return
+        if self.list_stride < 0:
+            return
+        clusters_abs = self.visible_audit_clusters_by_layer.get(int(layer_idx))
+        if clusters_abs is None:
+            return
+
+        with torch.no_grad():
+            device = queries.device
+            query_by_group = queries.view(
+                self.batch_groups, 1, self.group_size, self.head_dim
+            )[:, 0, :, :].to(torch.float32)
+            cluster_sizes = self.cluster_size[layer_idx].detach().to(torch.int64)
+            cluster_offsets = torch.cumsum(cluster_sizes, dim=-1) - cluster_sizes
+            retrieval_cluster_ids = self.cI[:, :self.nprobe].detach().to(torch.int64)
+            cluster_scores = self.dist.detach().to(torch.float32)
+            static_len = int(static_len)
+            base_static = int(self.static_pattern_start + self.static_pattern_end)
+            generated_count = max(0, static_len - base_static)
+
+            for group_idx in range(self.batch_groups):
+                batch_idx = group_idx // self.kv_head
+                kv_head_idx = group_idx % self.kv_head
+                steady_keys = self.steady_zone_keys[layer_idx][
+                    batch_idx, kv_head_idx, :static_len, :
+                ].to(device=device, dtype=torch.float32, non_blocking=True)
+                if self.list_stride > 0:
+                    list_keys = self.list_keys[layer_idx][
+                        batch_idx, kv_head_idx, :self.list_stride, :
+                    ].to(device=device, dtype=torch.float32, non_blocking=True)
+                    candidate_keys = torch.cat([steady_keys, list_keys], dim=0)
+                else:
+                    candidate_keys = steady_keys
+                candidate_len = int(candidate_keys.shape[0])
+                if candidate_len == 0:
+                    continue
+
+                selected_positions = list(range(static_len))
+                selected_token_ids = []
+                selected_token_types = []
+                for pos in range(static_len):
+                    token_id, token_type = self._static_token_id_and_type(pos, static_len)
+                    selected_token_ids.append(token_id)
+                    selected_token_types.append(token_type)
+
+                retrieval_clusters = []
+                for cluster_id_tensor in retrieval_cluster_ids[group_idx]:
+                    cluster_id = int(cluster_id_tensor.item())
+                    if cluster_id < 0:
+                        continue
+                    cluster_size = int(cluster_sizes[group_idx, cluster_id].item())
+                    if cluster_size <= 0:
+                        continue
+                    cluster_offset = int(cluster_offsets[group_idx, cluster_id].item())
+                    start = static_len + cluster_offset
+                    end = min(start + cluster_size, candidate_len)
+                    if start >= candidate_len:
+                        continue
+                    actual_size = max(0, end - start)
+                    token_ids = (
+                        clusters_abs[group_idx, cluster_id, :actual_size]
+                        .to(torch.int64)
+                        .cpu()
+                        .tolist()
+                    )
+                    selected_positions.extend(range(start, end))
+                    selected_token_ids.extend(int(x) for x in token_ids)
+                    selected_token_types.extend(["retrieval"] * len(token_ids))
+                    retrieval_clusters.append(
+                        {
+                            "cluster_id": int(cluster_id),
+                            "cluster_size": int(cluster_size),
+                            "used_size": int(actual_size),
+                            "cluster_score": float(cluster_scores[group_idx, cluster_id].item()),
+                            "token_ids": [int(x) for x in token_ids],
+                        }
+                    )
+
+                if not selected_positions:
+                    continue
+                selected_pos_tensor = torch.tensor(
+                    selected_positions, dtype=torch.long, device=device
+                )
+                scores = torch.matmul(
+                    query_by_group[group_idx],
+                    candidate_keys.transpose(0, 1),
+                ) * self.RSQRT_DIM
+                probs = torch.softmax(scores, dim=-1, dtype=torch.float32)
+                for local_head_idx in range(probs.shape[0]):
+                    weights = probs[local_head_idx].index_select(0, selected_pos_tensor)
+                    query_head_idx = int(kv_head_idx) * int(self.group_size) + int(local_head_idx)
+                    recorder.record(
+                        method_family="retro_no_est",
+                        decode_step=self.current_decode_step,
+                        layer_idx=layer_idx,
+                        group_idx=query_head_idx,
+                        kv_head_idx=kv_head_idx,
+                        head_start=query_head_idx,
+                        visible_tokens=len(selected_positions),
+                        selected_token_ids=selected_token_ids,
+                        selected_token_types=selected_token_types,
+                        selected_token_weights_mean=weights.detach().cpu().tolist(),
+                        generated_count=generated_count,
+                        retrieval_clusters=retrieval_clusters,
+                        score_note="weights are exact softmax over steady plus list candidates for this query head",
+                        extra_metrics={
+                            "selected_softmax_mass": float(weights.sum().item()),
+                        },
+                    )
 
 
     def sparse_attention_with_cudagraph(self, queries, layer_idx, static_len):

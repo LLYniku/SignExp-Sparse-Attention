@@ -44,6 +44,15 @@ def generate_completions(llm, tokenizer, prompts, max_new_tokens,
             args.attn_type,
             retrieval_budget=args.retrieval_budget,
             estimation_budget=args.estimation_budget,
+            cache_ratio=args.cache_ratio,
+            use_cuda_graph=args.use_cuda_graph,
+            gpu_only=args.gpu_only,
+            force_sparse_short_input=args.force_sparse_short_input,
+            signexp_keep_bits=args.signexp_keep_bits,
+            signexp_gen_keep=args.signexp_gen_keep,
+            quest_chunk_size=args.quest_chunk_size,
+            quest_gen_keep=args.quest_gen_keep,
+            retro_default_budget_match=args.retro_default_budget_match,
         )
         attn_config["RetroInfer"]["buffer_cluster_num"] = 200
 

@@ -15,6 +15,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')
 from config import add_config_args, generate_config
 
 LOCAL_LONGBENCH_ROOT = os.environ.get("LONGBENCH_LOCAL_ROOT", "/workspace/datasets/longbench/data")
+RESULT_ROOT = os.environ.get("RETRO_LONGBENCH_RESULT_ROOT", "results")
 
 
 model2path = json.load(open("config/model2path.json", "r"))
@@ -22,6 +23,99 @@ model2maxlen = json.load(open("config/model2maxlen.json", "r"))
 # we design specific prompt format and max generation length for each task, feel free to modify them to optimize model output
 dataset2prompt = json.load(open("config/dataset2prompt.json", "r"))
 dataset2maxlen = json.load(open("config/dataset2maxlen.json", "r"))
+
+
+FULL_SELECTOR_METHOD_SPECS = {
+    "retro_no_est": {
+        "output_slug": "retro_no_est_approx",
+        "label": "Retro(no-est) approx",
+        "attn_type": "RetroInfer",
+        "approx": True,
+    },
+    "quest_optimized": {
+        "output_slug": "quest_optimized",
+        "label": "Quest optimized",
+        "attn_type": "QuestNativeLikeLastPage",
+        "approx": False,
+    },
+    "exact_topk_optimized": {
+        "output_slug": "exact_topk_optimized",
+        "label": "ExactTopK optimized",
+        "attn_type": "ExactTopKOptimized",
+        "approx": False,
+    },
+    "signexp_global_steady": {
+        "output_slug": "signexp_global_steady",
+        "label": "Native SignExpGlobalSteadyOptimized",
+        "attn_type": "SignExpGlobalSteadyOptimized",
+        "approx": False,
+    },
+    "signexp_global_sink4comp": {
+        "output_slug": "signexp_global_sink4comp",
+        "label": "Native SignExpGlobalSink4CompOptimized",
+        "attn_type": "SignExpGlobalSink4CompOptimized",
+        "approx": False,
+    },
+    "signexp_perhead_sink4comp": {
+        "output_slug": "signexp_perhead_sink4comp",
+        "label": "Native PerHead SignExp Sink4Comp",
+        "attn_type": "SignExpGlobalSink4CompPerHeadOptimized",
+        "approx": False,
+    },
+}
+
+
+def parse_full_selector_methods(value: str) -> list[str]:
+    value = str(value or "all").strip()
+    if not value or value == "all":
+        return list(FULL_SELECTOR_METHOD_SPECS)
+    methods = []
+    for part in value.split(","):
+        method = part.strip()
+        if not method:
+            continue
+        if method not in FULL_SELECTOR_METHOD_SPECS:
+            raise ValueError(f"Unsupported full selector method: {method}")
+        methods.append(method)
+    if not methods:
+        raise ValueError("Expected at least one --full_selector_methods entry")
+    return methods
+
+
+def build_full_selector_method_configs(args, model_name: str, context_len: int) -> dict:
+    method_configs = {}
+    for source_method in args._full_selector_methods:
+        spec = FULL_SELECTOR_METHOD_SPECS[source_method]
+        selector_attn_type = spec["attn_type"]
+        if source_method == "retro_no_est":
+            selector_config = {
+                "retrieval_budget": 0.018,
+                "estimation_budget": 0.0,
+                "force_sparse_short_input": True,
+            }
+        else:
+            selector_full_config = generate_config(
+                model2path[model_name],
+                context_len,
+                selector_attn_type,
+                retrieval_budget=0.018,
+                estimation_budget=0.0,
+                force_sparse_short_input=True,
+                signexp_keep_bits=2,
+                signexp_gen_keep=1024,
+                quest_chunk_size=16,
+                quest_gen_keep=1024,
+                retro_default_budget_match=True,
+            )
+            selector_config = selector_full_config.get(selector_attn_type, {})
+        method_configs[spec["output_slug"]] = {
+            "source_method": source_method,
+            "label": spec["label"],
+            "attn_type": selector_attn_type,
+            "approx": bool(spec["approx"]),
+            "config": selector_config,
+        }
+    return method_configs
 
 
 def parse_args(args=None):
@@ -32,10 +126,77 @@ def parse_args(args=None):
     parser.add_argument('--e', action='store_true', help="Evaluate on LongBench-E")
     parser.add_argument('--task', type=str, required=True, help="task name. work when --e is false")
     parser.add_argument("--num_examples", type=int, default=-1, help="num of example to evaluate. -1 for all.")
+    parser.add_argument("--sample_ids", type=str, default="",
+                        help="Comma-separated original dataset sample ids to run. Keeps isolated audit runs from touching full-task outputs.")
     parser.add_argument("--extract_budget_stats", action="store_true",
                         help="Extract per-sample exact and estimated token budgets from the original RetroInfer implementation.")
     parser.add_argument("--budget_stats_dir", type=str, default="results/budget",
                         help="Output root for per-sample budget extraction.")
+    parser.add_argument("--topk_overlap_stat", action="store_true",
+                        help="Record exact-topk overlap/mass statistics from the native RetroInfer cache.")
+    parser.add_argument("--topk_overlap_dir", type=str, default="results/topk_overlap",
+                        help="Output root for native RetroInfer topk-overlap statistics.")
+    parser.add_argument("--topk_overlap_gen_keep", type=int, default=1024,
+                        help="Generated tokens forced visible for topk-overlap accounting.")
+    parser.add_argument("--topk_overlap_method_name", type=str, default="retro_no_est_native",
+                        help="Method name used in topk-overlap output paths.")
+    parser.add_argument("--selector_probe", action="store_true",
+                        help="Analysis-only selector probe for sign-only and SignExp bit sweeps on the native RetroInfer trajectory.")
+    parser.add_argument("--selector_probe_dir", type=str, default="results/selector_probe",
+                        help="Output root for selector-probe summaries.")
+    parser.add_argument("--selector_probe_bits", type=str, default="2,3,4",
+                        help="Comma-separated SignExp keep-bit values to probe, e.g. 2,3,4.")
+    parser.add_argument("--selector_probe_candidate_multipliers", type=str, default="1,2,4",
+                        help="Comma-separated candidate multipliers against the reference exact top-k size.")
+    parser.add_argument("--selector_probe_signexp_dtype", type=str, default="fp16",
+                        choices=["fp16", "bf16", "both"],
+                        help="Bit format to probe for SignExp truncation. Default matches the current native SignExp implementation.")
+    parser.add_argument("--selector_probe_gen_keep", type=int, default=1024,
+                        help="Generated tokens treated as forced-visible and excluded from prompt-side selector quality accounting.")
+    parser.add_argument("--selector_probe_method_name", type=str, default="retro_native_selector_probe",
+                        help="Method name used in selector-probe output paths.")
+    parser.add_argument("--selector_lut_compare", action="store_true",
+                        help="Analysis-only comparison of direct ternary LUT and A/S LUT SignExp-b2 selectors.")
+    parser.add_argument("--selector_lut_dir", type=str, default="results/selector_lut",
+                        help="Output root for selector LUT comparison summaries.")
+    parser.add_argument("--selector_lut_group_sizes", type=str, default="4,8",
+                        help="Comma-separated LUT group sizes, e.g. 4,8.")
+    parser.add_argument("--selector_lut_methods", type=str, default="direct_ternary,as",
+                        help="Comma-separated LUT methods: direct_ternary,as.")
+    parser.add_argument("--selector_lut_timing_records", type=int, default=64,
+                        help="Number of native record calls per sample to CUDA-synchronize and time for LUT scoring.")
+    parser.add_argument("--selector_lut_method_name", type=str, default="retro_native_selector_lut_compare",
+                        help="Method name used in selector-LUT output paths.")
+    parser.add_argument("--selector_fixed_sink_keep", type=int, default=0,
+                        help="Analysis mode: always keep the first N sink prompt tokens, and use the remaining budget on non-sink tokens.")
+    parser.add_argument("--stop_on_eos", action="store_true",
+                        help="Stop generation on EOS. Default preserves the original native runner ignore_eos=True behavior.")
+    parser.add_argument("--visible_audit", action="store_true",
+                        help="Write analysis-only visible-token audit records.")
+    parser.add_argument("--visible_audit_dir", type=str, default="results/visible_audit",
+                        help="Output root for analysis-only visible-token audit records.")
+    parser.add_argument("--visible_audit_manifest", type=str, default="",
+                        help="Manifest JSONL with task/sample_id/target_decode_steps for visible-token audit.")
+    parser.add_argument("--visible_audit_method_name", type=str, default="",
+                        help="Optional method label used in visible-token audit output paths.")
+    parser.add_argument("--visible_audit_compact", action="store_true",
+                        help="Store per-record split counts/masses without large token-level audit arrays.")
+    parser.add_argument("--full_selector_audit", action="store_true",
+                        help="When using Full_Flash_Attn, audit sparse selectors on the Full trajectory without changing outputs.")
+    parser.add_argument("--full_selector_methods", type=str, default="all",
+                        help="Comma-separated Full trajectory selector slugs, or all.")
+    parser.add_argument("--full_selector_audit_dir", type=str, default="results/full_selector_audit",
+                        help="Output root for Full trajectory selector audit records.")
+    parser.add_argument("--full_selector_audit_compact", action="store_true",
+                        help="Store Full selector audit without token-level detail arrays.")
+    parser.add_argument("--full_selector_probe", action="store_true",
+                        help="When using Full_Flash_Attn, run the native selector probe on the Full trajectory without changing outputs.")
+    parser.add_argument("--full_selector_probe_dir", type=str, default="results/full_selector_probe",
+                        help="Output root for Full trajectory selector-probe summaries.")
+    parser.add_argument("--full_selector_probe_method_name", type=str, default="full_trajectory_selector_probe",
+                        help="Method name used in Full trajectory selector-probe output paths.")
+    parser.add_argument("--max_new_tokens_override", type=int, default=-1,
+                        help="Analysis-only override for max_new_tokens. Default keeps dataset2maxlen unchanged.")
 
     parser = add_model_args(parser)
     parser = add_config_args(parser)
@@ -43,8 +204,9 @@ def parse_args(args=None):
     return parser.parse_args(args)
 
 
-def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, args, dataset_name):
-    for sample_id, json_obj in enumerate(tqdm(data)):
+def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, args, dataset_name, sample_offset=0):
+    for local_idx, json_obj in enumerate(tqdm(data)):
+        sample_id = int(json_obj.get("_audit_sample_id", sample_offset + local_idx))
         prompt = prompt_format.format(**json_obj)
 
         inputs = llm.tokenizer([prompt], return_tensors="pt", padding=True)
@@ -57,7 +219,26 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             attn_type,
             retrieval_budget=args.retrieval_budget,
             estimation_budget=args.estimation_budget,
+            force_sparse_short_input=args.force_sparse_short_input,
+            signexp_keep_bits=args.signexp_keep_bits,
+            signexp_gen_keep=args.signexp_gen_keep,
+            quest_chunk_size=args.quest_chunk_size,
+            quest_gen_keep=args.quest_gen_keep,
+            retro_default_budget_match=args.retro_default_budget_match,
         )
+        if args.signexp_layer_step_log and attn_type.startswith("SignExpGlobal"):
+            signexp_config = attn_config.setdefault(attn_type, {})
+            signexp_config.update(
+                {
+                    "layer_step_log": True,
+                    "layer_step_log_dir": args.signexp_layer_step_log_dir,
+                    "dataset": dataset_name,
+                    "model_name": model_name,
+                    "method_name": attn_type,
+                    "sample_id": sample_id,
+                    "sample_ids": [sample_id],
+                }
+            )
 
         llm.budget_context = None
         if args.extract_budget_stats and attn_type == "RetroInfer":
@@ -74,6 +255,147 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "all_classes": json_obj.get("all_classes"),
                 },
             }
+        llm.topk_overlap_context = None
+        if args.topk_overlap_stat and attn_type == "RetroInfer":
+            llm.topk_overlap_context = {
+                "output_root": args.topk_overlap_dir,
+                "method_name": args.topk_overlap_method_name,
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
+                "gen_keep": int(args.topk_overlap_gen_keep),
+                "extra": {
+                    "answers": json_obj.get("answers"),
+                    "length": json_obj.get("length"),
+                    "all_classes": json_obj.get("all_classes"),
+                },
+            }
+        llm.selector_probe_context = None
+        if (args.selector_probe or args.selector_lut_compare) and attn_type == "RetroInfer":
+            selector_output_root = (
+                args.selector_lut_dir if args.selector_lut_compare else args.selector_probe_dir
+            )
+            selector_method_name = (
+                args.selector_lut_method_name
+                if args.selector_lut_compare
+                else args.selector_probe_method_name
+            )
+            llm.selector_probe_context = {
+                "output_root": selector_output_root,
+                "method_name": selector_method_name,
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
+                "signexp_bits": args._selector_probe_bits,
+                "candidate_multipliers": args._selector_probe_candidate_multipliers,
+                "signexp_dtypes": args._selector_probe_signexp_dtypes,
+                "gen_keep": int(args.selector_probe_gen_keep),
+                "selector_lut_compare": bool(args.selector_lut_compare),
+                "selector_lut_group_sizes": args._selector_lut_group_sizes,
+                "selector_lut_methods": args._selector_lut_methods,
+                "selector_lut_timing_records": int(args.selector_lut_timing_records),
+                "fixed_sink_keep": int(args.selector_fixed_sink_keep),
+                "extra": {
+                    "answers": json_obj.get("answers"),
+                    "length": json_obj.get("length"),
+                    "all_classes": json_obj.get("all_classes"),
+                    "selector_probe_note": (
+                        "Analysis-only probe on the same native RetroInfer trajectory; "
+                        "does not alter attention outputs."
+                    ),
+                    "selector_lut_compare": bool(args.selector_lut_compare),
+                    "fixed_sink_keep": int(args.selector_fixed_sink_keep),
+                },
+            }
+        llm.visible_audit_context = None
+        if args.visible_audit:
+            target_steps = getattr(args, "_visible_audit_steps", {}).get(
+                (dataset_name, sample_id),
+                [],
+            )
+            llm.visible_audit_context = {
+                "output_root": args.visible_audit_dir,
+                "method_name": args.visible_audit_method_name or attn_type,
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
+                "target_steps": target_steps,
+                "store_token_details": not bool(args.visible_audit_compact),
+                "extra": {
+                    "answers": json_obj.get("answers"),
+                    "length": json_obj.get("length"),
+                    "all_classes": json_obj.get("all_classes"),
+                    "target_steps": target_steps,
+                    "visible_audit_compact": bool(args.visible_audit_compact),
+                },
+            }
+        llm.full_selector_audit_context = None
+        if args.full_selector_audit:
+            target_steps = getattr(args, "_visible_audit_steps", {}).get(
+                (dataset_name, sample_id),
+                [],
+            )
+            llm.full_selector_audit_context = {
+                "output_root": args.full_selector_audit_dir,
+                "method_configs": build_full_selector_method_configs(
+                    args,
+                    model_name,
+                    int(input_ids.shape[1]),
+                ),
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
+                "target_steps": target_steps,
+                "store_token_details": not bool(args.full_selector_audit_compact),
+                "extra": {
+                    "answers": json_obj.get("answers"),
+                    "length": json_obj.get("length"),
+                    "all_classes": json_obj.get("all_classes"),
+                    "target_steps": target_steps,
+                    "full_selector_audit_compact": bool(args.full_selector_audit_compact),
+                    "full_trajectory_note": (
+                        "Full_Flash_Attn decides generation; selectors are analysis-only and do not alter outputs."
+                    ),
+                },
+            }
+        llm.full_selector_probe_context = None
+        if args.full_selector_probe:
+            llm.full_selector_probe_context = {
+                "output_root": args.full_selector_probe_dir,
+                "method_name": args.full_selector_probe_method_name,
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
+                "signexp_bits": args._selector_probe_bits,
+                "candidate_multipliers": args._selector_probe_candidate_multipliers,
+                "signexp_dtypes": args._selector_probe_signexp_dtypes,
+                "gen_keep": int(args.selector_probe_gen_keep),
+                "selector_lut_group_sizes": args._selector_lut_group_sizes,
+                "selector_lut_methods": args._selector_lut_methods,
+                "selector_lut_timing_records": int(args.selector_lut_timing_records),
+                "fixed_sink_keep": int(args.selector_fixed_sink_keep),
+                "record_dense_signexp_selectors": False,
+                "retrieval_budget": float(args.retrieval_budget),
+                "extra": {
+                    "answers": json_obj.get("answers"),
+                    "length": json_obj.get("length"),
+                    "all_classes": json_obj.get("all_classes"),
+                    "full_selector_probe_note": (
+                        "Full_Flash_Attn decides generation; selector probe is analysis-only "
+                        "and does not alter attention outputs."
+                    ),
+                    "fixed_sink_keep": int(args.selector_fixed_sink_keep),
+                    "top1_miss_note": (
+                        "When fixed_sink_keep > 0, top1_miss/top8/top32 are measured on "
+                        "the non-sink prompt region selected by the dynamic selector budget."
+                    ),
+                },
+            }
 
         out = llm.generate(
             attention_type=attn_type,
@@ -82,7 +404,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             max_new_length=max_new_tokens, 
             attn_config=attn_config,
             do_sample=False,
-            ignore_eos=True
+            ignore_eos=not args.stop_on_eos
         )
 
         output = llm.tokenizer.batch_decode(out, skip_special_tokens=True)
@@ -101,6 +423,35 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "length": json_obj["length"],
                     "sample_id": sample_id,
                     "budget_summary": llm.last_budget_summary if args.extract_budget_stats else None,
+                    "topk_overlap_summary_file": (
+                        llm.last_topk_overlap_summary.get("summary_file")
+                        if args.topk_overlap_stat and llm.last_topk_overlap_summary is not None
+                        else None
+                    ),
+                    "selector_probe_summary_file": (
+                        llm.last_selector_probe_summary.get("summary_file")
+                        if (args.selector_probe or args.selector_lut_compare)
+                        and llm.last_selector_probe_summary is not None
+                        else None
+                    ),
+                    "visible_audit_summary_file": (
+                        llm.last_visible_audit_summary.get("audit_file")
+                        if args.visible_audit and llm.last_visible_audit_summary is not None
+                        else None
+                    ),
+                    "full_selector_audit_summary_files": (
+                        {
+                            name: summary.get("audit_file")
+                            for name, summary in llm.last_full_selector_audit_summary.items()
+                        }
+                        if args.full_selector_audit and llm.last_full_selector_audit_summary is not None
+                        else None
+                    ),
+                    "full_selector_probe_summary_file": (
+                        llm.last_full_selector_probe_summary.get("summary_file")
+                        if args.full_selector_probe and llm.last_full_selector_probe_summary is not None
+                        else None
+                    ),
                 }, 
                 f, 
                 ensure_ascii=False
@@ -160,6 +511,88 @@ def load_model(model_path, max_len, dtype, device):
     return llm
 
 
+def parse_sample_ids(value: str) -> list[int] | None:
+    value = str(value or "").strip()
+    if not value:
+        return None
+    ids = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        ids.append(int(part))
+    return ids
+
+
+def parse_int_list(value: str) -> list[int]:
+    items = []
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if part:
+            items.append(int(part))
+    if not items:
+        raise ValueError(f"Expected at least one integer in list: {value!r}")
+    return items
+
+
+def parse_float_list(value: str) -> list[float]:
+    items = []
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if part:
+            items.append(float(part))
+    if not items:
+        raise ValueError(f"Expected at least one float in list: {value!r}")
+    return items
+
+
+def parse_selector_probe_dtypes(value: str) -> list[str]:
+    value = str(value or "fp16").strip().lower()
+    if value == "both":
+        return ["fp16", "bf16"]
+    if value not in {"fp16", "bf16"}:
+        raise ValueError(f"Unsupported selector probe dtype: {value}")
+    return [value]
+
+
+def parse_selector_lut_methods(value: str) -> list[str]:
+    valid = {
+        "direct_ternary",
+        "direct_ternary_lut",
+        "as",
+        "as_lut",
+        "as_dense_equiv",
+        "as_lut_dense_equiv",
+    }
+    methods = []
+    for part in str(value or "").split(","):
+        method = part.strip().lower()
+        if not method:
+            continue
+        if method not in valid:
+            raise ValueError(f"Unsupported selector LUT method: {method}")
+        methods.append(method)
+    if not methods:
+        raise ValueError(f"Expected at least one selector LUT method: {value!r}")
+    return methods
+
+
+def load_visible_audit_steps(path: str) -> dict[tuple[str, int], list[int]]:
+    if not path:
+        return {}
+    steps: dict[tuple[str, int], list[int]] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            task = str(obj["task"])
+            sample_id = int(obj["sample_id"])
+            steps[(task, sample_id)] = [int(x) for x in obj.get("target_decode_steps", [])]
+    return steps
+
+
 
 if __name__ == '__main__':
     seed_everything(42)
@@ -170,8 +603,28 @@ if __name__ == '__main__':
     model_name = args.model
     device = args.device
     dtype = torch.float16 if args.dtype=='fp16' else torch.bfloat16
-    if args.extract_budget_stats:
+    if args.extract_budget_stats or args.topk_overlap_stat or args.selector_probe or args.selector_lut_compare:
         args.use_cuda_graph = False
+    if args.full_selector_probe:
+        args.use_cuda_graph = False
+    if args.visible_audit:
+        args.use_cuda_graph = False
+    args._sample_ids = parse_sample_ids(args.sample_ids)
+    args._visible_audit_steps = load_visible_audit_steps(args.visible_audit_manifest)
+    args._selector_probe_bits = parse_int_list(args.selector_probe_bits)
+    args._selector_probe_candidate_multipliers = parse_float_list(args.selector_probe_candidate_multipliers)
+    args._selector_probe_signexp_dtypes = parse_selector_probe_dtypes(args.selector_probe_signexp_dtype)
+    args._selector_lut_group_sizes = parse_int_list(args.selector_lut_group_sizes)
+    args._selector_lut_methods = parse_selector_lut_methods(args.selector_lut_methods)
+    args._full_selector_methods = parse_full_selector_methods(args.full_selector_methods)
+    if args.selector_lut_compare and 2 not in args._selector_probe_bits:
+        args._selector_probe_bits = [2] + args._selector_probe_bits
+    if (args.selector_probe or args.selector_lut_compare) and attn_type != "RetroInfer":
+        raise ValueError("--selector_probe/--selector_lut_compare are currently implemented only for --attn_type RetroInfer")
+    if args.full_selector_audit and attn_type != "Full_Flash_Attn":
+        raise ValueError("--full_selector_audit requires --attn_type Full_Flash_Attn")
+    if args.full_selector_probe and attn_type != "Full_Flash_Attn":
+        raise ValueError("--full_selector_probe requires --attn_type Full_Flash_Attn")
 
     max_length = model2maxlen[model_name]
     model_path = model2path[model_name]
@@ -185,10 +638,12 @@ if __name__ == '__main__':
         datasets = [args.task]
     
     # predict on each dataset
-    if not os.path.exists("results/pred"):
-        os.makedirs("results/pred")
-    if not os.path.exists("results/pred_e"):
-        os.makedirs("results/pred_e")
+    pred_root = os.path.join(RESULT_ROOT, "pred")
+    pred_e_root = os.path.join(RESULT_ROOT, "pred_e")
+    if not os.path.exists(pred_root):
+        os.makedirs(pred_root)
+    if not os.path.exists(pred_e_root):
+        os.makedirs(pred_e_root)
 
     for dataset in datasets:
         print(f"Predict {dataset}")
@@ -199,33 +654,61 @@ if __name__ == '__main__':
                 from datasets import load_dataset
                 data = load_dataset('THUDM/LongBench', local_dataset_name, split='test', trust_remote_code=True)
 
-            prefix = f"results/pred_e/{model_name}/{attn_type}"
+            prefix = os.path.join(pred_e_root, model_name, attn_type)
             if not os.path.exists(prefix):
                 os.makedirs(prefix)
-            out_path = f"{prefix}/{dataset}.jsonl"
+            out_path = os.path.join(prefix, f"{dataset}.jsonl")
         else:
             data = load_local_dataset(dataset)
             if data is None:
                 from datasets import load_dataset
                 data = load_dataset('THUDM/LongBench', dataset, split='test', trust_remote_code=True)
 
-            prefix = f"results/pred/{model_name}/{attn_type}"
+            prefix = os.path.join(pred_root, model_name, attn_type)
             if not os.path.exists(prefix):
                 os.makedirs(prefix)
-            out_path = f"{prefix}/{dataset}.jsonl"
+            out_path = os.path.join(prefix, f"{dataset}.jsonl")
 
         prompt_format = dataset2prompt[dataset]
         max_new_tokens = dataset2maxlen[dataset]
+        if int(args.max_new_tokens_override) > 0:
+            max_new_tokens = int(args.max_new_tokens_override)
         data_all = [data_sample for data_sample in data]
-        data_all = data_all[:num_examples] if num_examples > 0 else data_all
+        if args._sample_ids is not None:
+            selected_data = []
+            for sample_id in args._sample_ids:
+                if sample_id < 0 or sample_id >= len(data_all):
+                    raise ValueError(f"sample_id={sample_id} is out of range for {dataset} ({len(data_all)} samples)")
+                sample_obj = dict(data_all[sample_id])
+                sample_obj["_audit_sample_id"] = int(sample_id)
+                selected_data.append(sample_obj)
+            data_all = selected_data
+        else:
+            data_all = data_all[:num_examples] if num_examples > 0 else data_all
+        completed_samples = 0
+        if os.path.exists(out_path):
+            with open(out_path, "r", encoding="utf-8") as f:
+                completed_samples = sum(1 for line in f if line.strip())
+            if completed_samples > len(data_all):
+                raise ValueError(
+                    f"Existing output {out_path} has {completed_samples} records, "
+                    f"which exceeds selected sample count {len(data_all)}."
+                )
+        if completed_samples == len(data_all):
+            print(f"Skipping {dataset}: existing output already covers {completed_samples} samples.")
+            continue
+        if completed_samples > 0:
+            print(f"Resuming {dataset}: {completed_samples}/{len(data_all)} samples already exist.")
+        run_data = data_all[completed_samples:]
 
         get_pred(
             llm,
-            data_all,
+            run_data,
             max_new_tokens,
             prompt_format,
             model_name,
             out_path,
             args,
             dataset,
+            sample_offset=completed_samples,
         )

@@ -39,6 +39,7 @@ import subprocess
 import time
 import math
 import yaml
+import sys
 from pathlib import Path
 import nltk
 try:
@@ -103,7 +104,7 @@ def main(args):
     try:
         script = os.path.join(curr_folder, args.benchmark, f"{config['task']}.py")
         additional_args = " ".join([f"--{k} {v}" for k, v in config['args'].items()])
-        command = f"""python -u {script} \
+        command = f"""{sys.executable} -u {script} \
         --save_dir  {args.save_dir} \
         --save_name {args.task} \
         --subset {args.subset} \

@@ -2,6 +2,7 @@ import os
 import json
 import argparse
 import numpy as np
+RESULT_ROOT = os.environ.get("RETRO_LONGBENCH_RESULT_ROOT", "results")
 
 from metrics import (
     qa_f1_score,
@@ -53,7 +54,16 @@ def parse_args(args=None):
     parser.add_argument('--model', type=str, default=None, 
                         choices=["llama-3-8b-1048k", "qwen2.5-7b", "llama-3.1-8b", "qwen2.5-72b"])
     parser.add_argument("--attn_type", type=str, default="Full_Flash_Attn",
-                        choices=["Full_Flash_Attn", "RetroInfer"],
+                        choices=[
+                            "Full_Flash_Attn",
+                            "RetroInfer",
+                            "SignExpGlobalNoStatic",
+                            "SignExpGlobalNoStaticOptimized",
+                            "SignExpGlobalSteadyOptimized",
+                            "SignExpGlobalSink4CompOptimized",
+                            "QuestNativeLikeLastPage",
+                            "ExactTopKOptimized",
+                        ],
                         help="Attention method")
     parser.add_argument('--e', action='store_true', help="Evaluate on LongBench-E")
     return parser.parse_args(args)
@@ -97,9 +107,10 @@ if __name__ == '__main__':
     model_path = model2path[model_name]
 
     if args.e:
-        path = f"results/pred_e/{args.model}/{attn_type}/"
+        path = os.path.join(RESULT_ROOT, "pred_e", args.model, attn_type)
     else:
-        path = f"results/pred/{args.model}/{attn_type}/"
+        path = os.path.join(RESULT_ROOT, "pred", args.model, attn_type)
+    path = os.path.join(path, "")
     
     scores = dict()
     all_files = os.listdir(path)
@@ -109,7 +120,7 @@ if __name__ == '__main__':
             continue
         predictions, answers, lengths = [], [], []
         dataset = filename.split('.')[0]
-        with open(f"{path}{filename}", "r", encoding="utf-8") as f:
+        with open(os.path.join(path, filename), "r", encoding="utf-8") as f:
             for line in f:
                 data = json.loads(line)
                 predictions.append(data["pred"])
@@ -139,7 +150,7 @@ if __name__ == '__main__':
         print(f"{category} - {existed_sub_tasks} - average score: {avg_score:.2f}")
 
     print(f"\n")
-    out_path = f"{path}result.json"
+    out_path = os.path.join(path, "result.json")
 
     with open(out_path, "w") as f:
         json.dump(scores, f, ensure_ascii=False, indent=4)

@@ -20,11 +20,13 @@ if [ $# -ne 8 ]; then
 fi
 
 # Root Directories
-ROOT_DIR="./ruler_eval_result" # the path that stores generated task samples and model predictions.
+ROOT_DIR="${ROOT_DIR:-./ruler_eval_result}" # the path that stores generated task samples and model predictions.
+PYTHON_BIN="${PYTHON_BIN:-python}"
 
-NUM_SAMPLES=200
+NUM_SAMPLES="${NUM_SAMPLES:-200}"
 MAX_SEQ_LENGTH=${4}
 ATTN_TYPE=${3}
+RESULT_ATTN_NAME="${RESULT_ATTN_NAME:-${ATTN_TYPE}}"
 DEVICE=auto
 BUDGET_RATIO=${7}
 ESTIMATE_RATIO=${8}
@@ -48,18 +50,18 @@ if [ -z "${TASKS}" ]; then
     echo "Benchmark: ${BENCHMARK} is not supported"
     exit 1
 fi
+TASK=${5}
 
 # Start client (prepare data / call model API / obtain final metrics)
-RESULTS_DIR="${ROOT_DIR}/${MODEL_NAME}/${BENCHMARK}/${MAX_SEQ_LENGTH}/${ATTN_TYPE}"
-DATA_DIR="${RESULTS_DIR}/data"
-PRED_DIR="${RESULTS_DIR}/pred"
+RESULTS_DIR="${ROOT_DIR}/${MODEL_NAME}/${BENCHMARK}/${MAX_SEQ_LENGTH}/${RESULT_ATTN_NAME}"
+DATA_DIR="${RESULTS_DIR}/data/${TASK}"
+PRED_DIR="${RESULTS_DIR}/pred/${TASK}"
 rm -rf ${DATA_DIR}
 rm -rf ${PRED_DIR}
 mkdir -p ${DATA_DIR}
 mkdir -p ${PRED_DIR}
 
-TASK=${5}
-python -u data/prepare.py \
+"${PYTHON_BIN}" -u data/prepare.py \
     --save_dir ${DATA_DIR} \
     --benchmark ${BENCHMARK} \
     --task ${TASK} \
@@ -72,7 +74,7 @@ python -u data/prepare.py \
 
 DTYPE=${6}
 # numactl --cpunodebind=0,1 python -u pred/call_api.py \
-python -u pred/call_api.py \
+"${PYTHON_BIN}" -u pred/call_api.py \
     --model_name ${MODEL_NAME} \
     --attn_type ${ATTN_TYPE} \
     --max_len ${MAX_SEQ_LENGTH} \
@@ -87,8 +89,9 @@ python -u pred/call_api.py \
     --retrieval_budget ${BUDGET_RATIO} \
     --estimation_budget ${ESTIMATE_RATIO} \
     --synthetic_len ${MAX_SEQ_LENGTH} \
-    --prefill_method ${PREFILL_METHOD}
+    --prefill_method ${PREFILL_METHOD} \
+    ${EXTRA_GENERATE_ARGS:-}
 
-python -u eval/evaluate.py \
+"${PYTHON_BIN}" -u eval/evaluate.py \
     --data_dir ${PRED_DIR} \
     --benchmark ${BENCHMARK}

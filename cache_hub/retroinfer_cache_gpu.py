@@ -63,12 +63,20 @@ class retroinfer_cache_gpu(KV_Cache):
         self.UPDATE_SEGMENT = 1024   # update segment size
         self.UPDATE_CENTROIDS = max(round(self.UPDATE_SEGMENT / (avg_cluster_size*8)) * 8, 8)  # must be divisible by 8
         self.UPDATE_NPROBE = max(round(self.UPDATE_CENTROIDS * retrieval_budget), 1)  # update retrieve zone size per segment
-        self.UPDATE_ES = max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)  # update estimation zone size per segment
+        self.UPDATE_ES = (
+            0
+            if float(estimation_budget) <= 0
+            else max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)
+        )  # update estimation zone size per segment
 
         self.BUILD_SEGMENT = 16384 if self.batch_size < 8 else 8192    # min length to build index when prefilling
         self.BUILD_CENTROIDS = max(round(self.BUILD_SEGMENT / (avg_cluster_size*8)) * 8, 8)  # must be divisible by 8
         self.BUILD_NPROBE = max(round(self.BUILD_CENTROIDS * retrieval_budget), 1)  # build retrieve zone size per segment
-        self.BUILD_ES = max(round(self.BUILD_CENTROIDS * estimation_budget), 1)  # build estimation zone size per segment
+        self.BUILD_ES = (
+            0
+            if float(estimation_budget) <= 0
+            else max(round(self.BUILD_CENTROIDS * estimation_budget), 1)
+        )  # build estimation zone size per segment
 
         # whether to build index when prefilling, update index when decoding
         self.input_length = self.max_length - max_new_length
