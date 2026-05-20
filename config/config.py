@@ -2,23 +2,6 @@ import os, json, math
 from pathlib import Path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
-C10_SIGNEXP_SWEEP_CONFIGS = {
-    "SignExpHybridSharedAlpha0p25Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.25},
-    "SignExpHybridSharedAlpha0p50Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.50},
-    "SignExpHybridSharedAlpha0p75Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.75},
-    "SignExpHybridSharedAlpha0p875Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.875},
-    "SignExpSupportB0p25Sink4CompOptimized": {"rule": "support", "beta": 0.25},
-    "SignExpSupportB0p50Sink4CompOptimized": {"rule": "support", "beta": 0.50},
-    "SignExpSupportB1p00Sink4CompOptimized": {"rule": "support", "beta": 1.00},
-    "SignExpIDFSharedSink4CompOptimized": {"rule": "idf_shared", "use_idf": True},
-    "SignExpIDFSupportB0p25Sink4CompOptimized": {"rule": "idf_support", "beta": 0.25, "use_idf": True},
-    "SignExpIDFSupportB0p50Sink4CompOptimized": {"rule": "idf_support", "beta": 0.50, "use_idf": True},
-    "SignExpIDFSupportB1p00Sink4CompOptimized": {"rule": "idf_support", "beta": 1.00, "use_idf": True},
-    "SignExpIDFSupportHalo4Sink4CompOptimized": {"rule": "idf_support_halo", "beta": 0.50, "halo": 4, "use_idf": True},
-    "SignExpIDFSupportHalo8Sink4CompOptimized": {"rule": "idf_support_halo", "beta": 0.50, "halo": 8, "use_idf": True},
-    "SignExpIDFSupportHalo16Sink4CompOptimized": {"rule": "idf_support_halo", "beta": 0.50, "halo": 16, "use_idf": True},
-}
-
 
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
@@ -29,8 +12,7 @@ def add_config_args(parser):
                             "SignExpGlobalNoStaticOptimized",
                             "SignExpGlobalSteadyOptimized",
                             "SignExpGlobalSink4CompOptimized",
-                            "SignExpGlobalSink4CompLayerMaxSharedOptimized",
-                            *C10_SIGNEXP_SWEEP_CONFIGS.keys(),
+                            "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
                             "SignExpGlobalSink4CompPerHeadOptimized",
                             "SignExpGlobalSteady64ExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompExtraToRetrievalOptimized",
@@ -39,7 +21,6 @@ def add_config_args(parser):
                             "ExactTopKOptimized",
                             "ExactTopKSink4CompOptimized",
                             "SharedExactTopKSink4CompOptimized",
-                            "ExactTopKLayerMaxSharedSink4CompOptimized",
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -125,8 +106,7 @@ def generate_config(
         "SignExpGlobalNoStaticOptimized",
         "SignExpGlobalSteadyOptimized",
         "SignExpGlobalSink4CompOptimized",
-        "SignExpGlobalSink4CompLayerMaxSharedOptimized",
-        *C10_SIGNEXP_SWEEP_CONFIGS.keys(),
+        "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
         "SignExpGlobalSink4CompPerHeadOptimized",
         "SignExpGlobalSteady64ExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompExtraToRetrievalOptimized",
@@ -137,8 +117,7 @@ def generate_config(
             "SignExpGlobalNoStaticOptimized": "retro_no_static_gen",
             "SignExpGlobalSteadyOptimized": "retro_steady_gen",
             "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
-            "SignExpGlobalSink4CompLayerMaxSharedOptimized": "retro_sink4_comp_gen",
-            **{name: "retro_sink4_comp_gen" for name in C10_SIGNEXP_SWEEP_CONFIGS},
+            "SignExpHybridSharedAlpha0p50Sink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
             "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
@@ -159,15 +138,8 @@ def generate_config(
             "optimized": optimized,
             "precompute_signexp_key_cache": optimized,
             "exact_impl": "compact" if optimized else "masked_full",
-            "shared_selection_rule": (
-                "layermax"
-                if attn_type == "SignExpGlobalSink4CompLayerMaxSharedOptimized"
-                else C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("rule", "rank_major_union")
-            ),
-            "selector_alpha": C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("alpha", 0.75),
-            "selector_beta": C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("beta", 0.50),
-            "selector_halo_width": C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("halo", 0),
-            "selector_use_idf": bool(C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("use_idf", False)),
+            "shared_selection_rule": "hybrid" if attn_type == "SignExpHybridSharedAlpha0p50Sink4CompOptimized" else "rank_major_union",
+            "selector_alpha": 0.50 if attn_type == "SignExpHybridSharedAlpha0p50Sink4CompOptimized" else 0.75,
             "retro_default_budget_match": bool(
                 retro_default_budget_match or attn_type in extra_to_retrieval_types
             ),
@@ -183,16 +155,14 @@ def generate_config(
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
     elif attn_type in (
-            "ExactTopKOptimized",
-            "ExactTopKSink4CompOptimized",
-            "SharedExactTopKSink4CompOptimized",
-            "ExactTopKLayerMaxSharedSink4CompOptimized",
+        "ExactTopKOptimized",
+        "ExactTopKSink4CompOptimized",
+        "SharedExactTopKSink4CompOptimized",
     ):
         budget_reference = {
             "ExactTopKOptimized": "Native SignExpGlobalNoStaticOptimized",
             "ExactTopKSink4CompOptimized": "Native SignExpGlobalSink4CompOptimized",
             "SharedExactTopKSink4CompOptimized": "Native SignExpGlobalSink4CompOptimized",
-            "ExactTopKLayerMaxSharedSink4CompOptimized": "Native SignExpGlobalSink4CompOptimized",
         }[attn_type]
         _config[attn_type] = {
             "retrieval_budget": retrieval_budget,
@@ -205,7 +175,6 @@ def generate_config(
                 else "retro_retrieval_tokens_plus_retro_steady_static_count"
             ),
             "shared_selection": attn_type == "SharedExactTopKSink4CompOptimized",
-            "shared_selection_rule": "layermax" if attn_type == "ExactTopKLayerMaxSharedSink4CompOptimized" else "rank_major_union",
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
     

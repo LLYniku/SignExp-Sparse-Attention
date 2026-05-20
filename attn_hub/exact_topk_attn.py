@@ -12,7 +12,6 @@ from .signexpglobal_attn import (
     _retro_retrieval_budget_tokens,
     _retro_steady_prompt_static_count,
     _signexpglobal_forced_indices_and_budget,
-    _build_layermax_topk_indices,
 )
 
 
@@ -552,129 +551,6 @@ def shared_exact_topk_sink4_comp_optimized_decode_attn(
             score_note=(
                 "shared exact-QK top-k with the same sink4-comp budget as "
                 "SignExpGlobalSink4CompOptimized"
-            ),
-        )
-
-        cur_key = key_states[bdx : bdx + 1, :, :cur_len, :].index_select(2, selected_idx)
-        cur_value = value_states[bdx : bdx + 1, :, :cur_len, :].index_select(2, selected_idx)
-        cur_attn = torch.matmul(
-            query_states[bdx : bdx + 1], cur_key.transpose(2, 3)
-        ) / math.sqrt(head_dim)
-        cur_probs = F.softmax(cur_attn, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        output_rows.append(torch.matmul(cur_probs, cur_value))
-
-    return torch.cat(output_rows, dim=0).transpose(1, 2).contiguous()
-
-
-def exact_topk_layermax_shared_sink4_comp_optimized_decode_attn(
-    query_states,
-    key_states,
-    value_states,
-    layer_idx,
-    full_attn_cache,
-    exact_topk_config,
-):
-    valid_len = (
-        full_attn_cache.valid_length
-        if layer_idx == full_attn_cache.layer_num - 1
-        else full_attn_cache.valid_length + 1
-    )
-    max_valid_len = int(valid_len.max().item()) if torch.is_tensor(valid_len) else int(valid_len)
-    retrieval_ratio = float(exact_topk_config.get("retrieval_budget", 0.018))
-    retro_default_budget_match = bool(exact_topk_config.get("retro_default_budget_match", False))
-    prompt_lengths_for_fallback = getattr(full_attn_cache, "prompt_length", None)
-    if prompt_lengths_for_fallback is not None and retro_default_budget_match:
-        prompt_lengths_for_fallback = prompt_lengths_for_fallback.to(
-            valid_len.device if torch.is_tensor(valid_len) else query_states.device
-        )
-        valid_len_for_fallback = valid_len if torch.is_tensor(valid_len) else torch.full(
-            (prompt_lengths_for_fallback.numel(),),
-            int(valid_len),
-            dtype=torch.int32,
-            device=prompt_lengths_for_fallback.device,
-        )
-        if _all_rows_retro_default_full_fallback(
-            prompt_lengths=prompt_lengths_for_fallback,
-            valid_len=valid_len_for_fallback,
-            retrieval_budget=retrieval_ratio,
-        ):
-            return full_decode_attn(query_states, key_states, value_states, layer_idx, full_attn_cache)
-
-    query_states = query_states.transpose(1, 2).contiguous()
-    key_states = key_states[:, :max_valid_len, :, :].transpose(1, 2).contiguous()
-    value_states = value_states[:, :max_valid_len, :, :].transpose(1, 2).contiguous()
-
-    num_heads = query_states.shape[1]
-    num_kv_heads = key_states.shape[1]
-    key_states = _repeat_kv(key_states, num_heads // num_kv_heads)
-    value_states = _repeat_kv(value_states, num_heads // num_kv_heads)
-
-    head_dim = query_states.shape[-1]
-    attn_scores = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(head_dim)
-
-    bsz = query_states.shape[0]
-    prompt_lengths = getattr(full_attn_cache, "prompt_length", None)
-    if prompt_lengths is None:
-        prompt_lengths = torch.full(
-            (bsz,), max_valid_len, dtype=torch.int32, device=query_states.device
-        )
-    prompt_lengths = prompt_lengths.to(query_states.device)
-    valid_len = valid_len.to(query_states.device) if torch.is_tensor(valid_len) else torch.full(
-        (bsz,), int(valid_len), dtype=torch.int32, device=query_states.device
-    )
-
-    gen_keep = int(exact_topk_config.get("gen_keep", 1024))
-    output_rows = []
-
-    for bdx in range(bsz):
-        cur_len = int(valid_len[bdx].item())
-        prompt_len = int(prompt_lengths[bdx].item())
-        prompt_len = max(0, min(prompt_len, cur_len))
-        generated_count = max(0, cur_len - prompt_len)
-        if retro_default_budget_match:
-            (
-                forced_indices,
-                effective_budget,
-                _static_compensation,
-                _gen_visible_tokens,
-                _,
-                _budget_components,
-            ) = _signexpglobal_retro_default_forced_indices_and_budget(
-                prompt_len=prompt_len,
-                cur_len=cur_len,
-                retrieval_budget=retrieval_ratio,
-                preserve_mode=str(exact_topk_config.get("preserve_mode", "retro_sink4_comp_gen")),
-            )
-        else:
-            retrieval_tokens = _retro_retrieval_budget_tokens(prompt_len, retrieval_ratio)
-            forced_indices, effective_budget, _static_compensation, _gen_visible_tokens, _ = (
-                _signexpglobal_forced_indices_and_budget(
-                    prompt_len=prompt_len,
-                    cur_len=cur_len,
-                    retrieval_tokens=retrieval_tokens,
-                    gen_keep=gen_keep,
-                    preserve_mode="retro_sink4_comp_gen",
-                )
-            )
-        cur_scores = attn_scores[bdx : bdx + 1, :, :, :cur_len]
-        selected_idx = _build_layermax_topk_indices(
-            cur_scores,
-            effective_budget,
-            forced_indices,
-            sort_indices=True,
-        )[0]
-
-        _record_shared_exact_topk_visible_audit(
-            full_attn_cache=full_attn_cache,
-            attn_scores=cur_scores,
-            selected_idx=selected_idx,
-            layer_idx=layer_idx,
-            prompt_len=prompt_len,
-            generated_count=generated_count,
-            forced_indices=forced_indices,
-            score_note=(
-                "per-layer max-over-head exact-QK top-k with the same sink4-comp "
-                "budget as SignExpGlobalSink4CompOptimized"
             ),
         )
 

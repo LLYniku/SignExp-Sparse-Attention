@@ -8,8 +8,7 @@ from .signexpglobal_attn import (
     signexpglobal_sink4_comp_perhead_extra_to_retrieval_optimized_decode_attn,
     signexpglobal_sink4_comp_perhead_optimized_decode_attn,
     signexpglobal_sink4_comp_optimized_decode_attn,
-    signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn,
-    signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn,
+    signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn,
     signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn,
     signexpglobal_steady_optimized_decode_attn,
 )
@@ -17,7 +16,6 @@ from .quest_native_attn import quest_native_like_lastpage_decode_attn
 from .exact_topk_attn import (
     exact_topk_optimized_decode_attn,
     exact_topk_sink4_comp_optimized_decode_attn,
-    exact_topk_layermax_shared_sink4_comp_optimized_decode_attn,
     shared_exact_topk_sink4_comp_optimized_decode_attn,
 )
 

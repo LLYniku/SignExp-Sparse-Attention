@@ -10,8 +10,7 @@ from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_cache_gpu
 from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      signexpglobal_no_static_decode_attn, signexpglobal_no_static_optimized_decode_attn, \
                      signexpglobal_sink4_comp_optimized_decode_attn, signexpglobal_steady_optimized_decode_attn, \
-                     signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn, \
-                     signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn, \
+                     signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn, \
                      signexpglobal_sink4_comp_perhead_optimized_decode_attn, \
                      signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn, \
                      signexpglobal_sink4_comp_extra_to_retrieval_optimized_decode_attn, \
@@ -19,34 +18,16 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      quest_native_like_lastpage_decode_attn, exact_topk_optimized_decode_attn, \
                      exact_topk_sink4_comp_optimized_decode_attn, \
                      shared_exact_topk_sink4_comp_optimized_decode_attn, \
-                     exact_topk_layermax_shared_sink4_comp_optimized_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import qwen_25_7b_8_thresholds, qwen_25_72b_8_thresholds
 from .minfer_patterns import qwen_25_7b_best_patterns, qwen_25_72b_best_patterns
 
-SIGNEXPGLOBAL_C10_SWEEP_ATTN_TYPES = (
-    'SignExpHybridSharedAlpha0p25Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p75Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p875Sink4CompOptimized',
-    'SignExpSupportB0p25Sink4CompOptimized',
-    'SignExpSupportB0p50Sink4CompOptimized',
-    'SignExpSupportB1p00Sink4CompOptimized',
-    'SignExpIDFSharedSink4CompOptimized',
-    'SignExpIDFSupportB0p25Sink4CompOptimized',
-    'SignExpIDFSupportB0p50Sink4CompOptimized',
-    'SignExpIDFSupportB1p00Sink4CompOptimized',
-    'SignExpIDFSupportHalo4Sink4CompOptimized',
-    'SignExpIDFSupportHalo8Sink4CompOptimized',
-    'SignExpIDFSupportHalo16Sink4CompOptimized',
-)
 SIGNEXPGLOBAL_ATTN_TYPES = (
     'SignExpGlobalNoStatic',
     'SignExpGlobalNoStaticOptimized',
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
-    'SignExpGlobalSink4CompLayerMaxSharedOptimized',
-    *SIGNEXPGLOBAL_C10_SWEEP_ATTN_TYPES,
+    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
@@ -56,8 +37,7 @@ SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES = (
     'SignExpGlobalNoStaticOptimized',
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
-    'SignExpGlobalSink4CompLayerMaxSharedOptimized',
-    *SIGNEXPGLOBAL_C10_SWEEP_ATTN_TYPES,
+    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
@@ -68,7 +48,6 @@ EXACT_TOPK_ATTN_TYPES = (
     'ExactTopKOptimized',
     'ExactTopKSink4CompOptimized',
     'SharedExactTopKSink4CompOptimized',
-    'ExactTopKLayerMaxSharedSink4CompOptimized',
 )
 FLASH_CACHE_ATTN_TYPES = ('Full_Flash_Attn',) + SIGNEXPGLOBAL_ATTN_TYPES + QUEST_ATTN_TYPES + EXACT_TOPK_ATTN_TYPES
 
@@ -433,13 +412,8 @@ class QwenModel(LLM):
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signexpglobal_config
             )
-        elif self.attention_type == 'SignExpGlobalSink4CompLayerMaxSharedOptimized':
-            attn_out = signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn(
-                query_states, key_states, value_states, layer_idx,
-                self.kv_cache, self.signexpglobal_config
-            )
-        elif self.attention_type in SIGNEXPGLOBAL_C10_SWEEP_ATTN_TYPES:
-            attn_out = signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn(
+        elif self.attention_type == 'SignExpHybridSharedAlpha0p50Sink4CompOptimized':
+            attn_out = signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signexpglobal_config
             )
@@ -480,11 +454,6 @@ class QwenModel(LLM):
             )
         elif self.attention_type == 'SharedExactTopKSink4CompOptimized':
             attn_out = shared_exact_topk_sink4_comp_optimized_decode_attn(
-                query_states, key_states, value_states, layer_idx,
-                self.kv_cache, self.exact_topk_config
-            )
-        elif self.attention_type == 'ExactTopKLayerMaxSharedSink4CompOptimized':
-            attn_out = exact_topk_layermax_shared_sink4_comp_optimized_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.exact_topk_config
             )
