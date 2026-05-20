@@ -2,6 +2,23 @@ import os, json, math
 from pathlib import Path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
+C10_SIGNEXP_SWEEP_CONFIGS = {
+    "SignExpHybridSharedAlpha0p25Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.25},
+    "SignExpHybridSharedAlpha0p50Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.50},
+    "SignExpHybridSharedAlpha0p75Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.75},
+    "SignExpHybridSharedAlpha0p875Sink4CompOptimized": {"rule": "hybrid", "alpha": 0.875},
+    "SignExpSupportB0p25Sink4CompOptimized": {"rule": "support", "beta": 0.25},
+    "SignExpSupportB0p50Sink4CompOptimized": {"rule": "support", "beta": 0.50},
+    "SignExpSupportB1p00Sink4CompOptimized": {"rule": "support", "beta": 1.00},
+    "SignExpIDFSharedSink4CompOptimized": {"rule": "idf_shared", "use_idf": True},
+    "SignExpIDFSupportB0p25Sink4CompOptimized": {"rule": "idf_support", "beta": 0.25, "use_idf": True},
+    "SignExpIDFSupportB0p50Sink4CompOptimized": {"rule": "idf_support", "beta": 0.50, "use_idf": True},
+    "SignExpIDFSupportB1p00Sink4CompOptimized": {"rule": "idf_support", "beta": 1.00, "use_idf": True},
+    "SignExpIDFSupportHalo4Sink4CompOptimized": {"rule": "idf_support_halo", "beta": 0.50, "halo": 4, "use_idf": True},
+    "SignExpIDFSupportHalo8Sink4CompOptimized": {"rule": "idf_support_halo", "beta": 0.50, "halo": 8, "use_idf": True},
+    "SignExpIDFSupportHalo16Sink4CompOptimized": {"rule": "idf_support_halo", "beta": 0.50, "halo": 16, "use_idf": True},
+}
+
 
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
@@ -13,6 +30,7 @@ def add_config_args(parser):
                             "SignExpGlobalSteadyOptimized",
                             "SignExpGlobalSink4CompOptimized",
                             "SignExpGlobalSink4CompLayerMaxSharedOptimized",
+                            *C10_SIGNEXP_SWEEP_CONFIGS.keys(),
                             "SignExpGlobalSink4CompPerHeadOptimized",
                             "SignExpGlobalSteady64ExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompExtraToRetrievalOptimized",
@@ -108,6 +126,7 @@ def generate_config(
         "SignExpGlobalSteadyOptimized",
         "SignExpGlobalSink4CompOptimized",
         "SignExpGlobalSink4CompLayerMaxSharedOptimized",
+        *C10_SIGNEXP_SWEEP_CONFIGS.keys(),
         "SignExpGlobalSink4CompPerHeadOptimized",
         "SignExpGlobalSteady64ExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompExtraToRetrievalOptimized",
@@ -119,6 +138,7 @@ def generate_config(
             "SignExpGlobalSteadyOptimized": "retro_steady_gen",
             "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSink4CompLayerMaxSharedOptimized": "retro_sink4_comp_gen",
+            **{name: "retro_sink4_comp_gen" for name in C10_SIGNEXP_SWEEP_CONFIGS},
             "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
             "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
@@ -142,8 +162,12 @@ def generate_config(
             "shared_selection_rule": (
                 "layermax"
                 if attn_type == "SignExpGlobalSink4CompLayerMaxSharedOptimized"
-                else "rank_major_union"
+                else C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("rule", "rank_major_union")
             ),
+            "selector_alpha": C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("alpha", 0.75),
+            "selector_beta": C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("beta", 0.50),
+            "selector_halo_width": C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("halo", 0),
+            "selector_use_idf": bool(C10_SIGNEXP_SWEEP_CONFIGS.get(attn_type, {}).get("use_idf", False)),
             "retro_default_budget_match": bool(
                 retro_default_budget_match or attn_type in extra_to_retrieval_types
             ),
