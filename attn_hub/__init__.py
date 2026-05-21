@@ -9,6 +9,7 @@ from .signexpglobal_attn import (
     signexpglobal_sink4_comp_perhead_optimized_decode_attn,
     signexpglobal_sink4_comp_optimized_decode_attn,
     signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn,
+    signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn,
     signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn,
     signexpglobal_steady_optimized_decode_attn,
 )

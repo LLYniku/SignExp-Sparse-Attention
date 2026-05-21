@@ -1078,6 +1078,27 @@ def signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn(
     patched_config = dict(signexpglobal_config)
     patched_config["shared_selection_rule"] = "hybrid"
     patched_config["selector_alpha"] = 0.50
+    return signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn(
+        query_states,
+        key_states,
+        value_states,
+        layer_idx,
+        full_attn_cache,
+        patched_config,
+    )
+
+
+def signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    signexpglobal_config,
+):
+    patched_config = dict(signexpglobal_config)
+    patched_config["shared_selection_rule"] = "hybrid"
+    patched_config["selector_alpha"] = float(patched_config.get("selector_alpha", 0.50))
     return _signexpglobal_optimized_decode_attn(
         query_states,
         key_states,
