@@ -225,6 +225,13 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             quest_chunk_size=args.quest_chunk_size,
             quest_gen_keep=args.quest_gen_keep,
             retro_default_budget_match=args.retro_default_budget_match,
+            magicpig_lsh_k=args.magicpig_lsh_k,
+            magicpig_lsh_l=args.magicpig_lsh_l,
+            magicpig_seed=args.magicpig_seed,
+            magicpig_sink_keep=args.magicpig_sink_keep,
+            magicpig_local_keep=args.magicpig_local_keep,
+            magicpig_gen_keep=args.magicpig_gen_keep,
+            magicpig_collision_threshold=args.magicpig_collision_threshold,
         )
         if args.signexp_layer_step_log and attn_type.startswith("SignExpGlobal"):
             signexp_config = attn_config.setdefault(attn_type, {})

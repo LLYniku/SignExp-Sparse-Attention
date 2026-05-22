@@ -20,6 +20,7 @@ from .exact_topk_attn import (
     exact_topk_layermax_shared_sink4_comp_optimized_decode_attn,
     shared_exact_topk_sink4_comp_optimized_decode_attn,
 )
+from .magicpig_lsh_attn import magicpig_lsh_decode_attn
 
 try:
     from .minfer import prefill_minfer

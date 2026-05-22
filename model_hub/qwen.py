@@ -20,6 +20,7 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      exact_topk_sink4_comp_optimized_decode_attn, \
                      shared_exact_topk_sink4_comp_optimized_decode_attn, \
                      exact_topk_layermax_shared_sink4_comp_optimized_decode_attn, \
+                     magicpig_lsh_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import qwen_25_7b_8_thresholds, qwen_25_72b_8_thresholds
 from .minfer_patterns import qwen_25_7b_best_patterns, qwen_25_72b_best_patterns
@@ -70,7 +71,12 @@ EXACT_TOPK_ATTN_TYPES = (
     'SharedExactTopKSink4CompOptimized',
     'ExactTopKLayerMaxSharedSink4CompOptimized',
 )
-FLASH_CACHE_ATTN_TYPES = ('Full_Flash_Attn',) + SIGNEXPGLOBAL_ATTN_TYPES + QUEST_ATTN_TYPES + EXACT_TOPK_ATTN_TYPES
+MAGICPIG_ATTN_TYPES = (
+    'magicpig_official_lsh_source_faithful',
+    'magicpig_official_lsh_budget_matched',
+    'magicpig_official_lsh_budget_matched_relaxed_collision_fill',
+)
+FLASH_CACHE_ATTN_TYPES = ('Full_Flash_Attn',) + SIGNEXPGLOBAL_ATTN_TYPES + QUEST_ATTN_TYPES + EXACT_TOPK_ATTN_TYPES + MAGICPIG_ATTN_TYPES
 
 
 class QwenLayer:
@@ -310,6 +316,14 @@ class QwenModel(LLM):
                     for device_idx in self.kv_cache.device_list
                 }
                 self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in MAGICPIG_ATTN_TYPES:
+                self.magicpig_config = qwen_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
         elif self.attention_type == 'RetroInfer':
             retroinfer_config = qwen_config.get(self.attention_type)
 
@@ -488,6 +502,11 @@ class QwenModel(LLM):
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.exact_topk_config
             )
+        elif self.attention_type in MAGICPIG_ATTN_TYPES:
+            attn_out = magicpig_lsh_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.magicpig_config
+            )
         elif self.attention_type == 'RetroInfer':
             attn_out = retroinfer_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
         else:
@@ -519,6 +538,7 @@ class QwenModel(LLM):
                     self.attention_type in SIGNEXPGLOBAL_ATTN_TYPES
                     or self.attention_type in QUEST_ATTN_TYPES
                     or self.attention_type in EXACT_TOPK_ATTN_TYPES
+                    or self.attention_type in MAGICPIG_ATTN_TYPES
                 ):
                     self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[next_device]
         elif self.attention_type == 'RetroInfer':

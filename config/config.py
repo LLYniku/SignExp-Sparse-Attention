@@ -40,6 +40,9 @@ def add_config_args(parser):
                             "ExactTopKSink4CompOptimized",
                             "SharedExactTopKSink4CompOptimized",
                             "ExactTopKLayerMaxSharedSink4CompOptimized",
+                            "magicpig_official_lsh_source_faithful",
+                            "magicpig_official_lsh_budget_matched",
+                            "magicpig_official_lsh_budget_matched_relaxed_collision_fill",
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -62,6 +65,20 @@ def add_config_args(parser):
                         help="Generated tokens forced visible for native QuestNativeLikeLastPage.")
     parser.add_argument("--retro_default_budget_match", action="store_true",
                         help="Use RetroInfer default/offload full-fallback and dynamic visible-token budget for native sparse methods.")
+    parser.add_argument("--magicpig_lsh_k", type=int, default=10,
+                        help="MagicPIG SimHash bits per table.")
+    parser.add_argument("--magicpig_lsh_l", type=int, default=150,
+                        help="MagicPIG number of LSH tables.")
+    parser.add_argument("--magicpig_seed", type=int, default=42,
+                        help="MagicPIG source-port deterministic hyperplane seed.")
+    parser.add_argument("--magicpig_sink_keep", type=int, default=4,
+                        help="MagicPIG fixed sink tokens.")
+    parser.add_argument("--magicpig_local_keep", type=int, default=64,
+                        help="MagicPIG fixed local prompt tail tokens.")
+    parser.add_argument("--magicpig_gen_keep", type=int, default=1024,
+                        help="MagicPIG fixed latest generated tokens.")
+    parser.add_argument("--magicpig_collision_threshold", type=int, default=2,
+                        help="MagicPIG source collision threshold; official source uses at least two table collisions.")
     return parser
 
 
@@ -90,6 +107,9 @@ def generate_config(
     signexp_keep_bits=2, signexp_gen_keep=1024,
     quest_chunk_size=16, quest_gen_keep=1024,
     retro_default_budget_match=False,
+    magicpig_lsh_k=10, magicpig_lsh_l=150, magicpig_seed=42,
+    magicpig_sink_keep=4, magicpig_local_keep=64, magicpig_gen_keep=1024,
+    magicpig_collision_threshold=2,
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -207,6 +227,37 @@ def generate_config(
             "shared_selection": attn_type == "SharedExactTopKSink4CompOptimized",
             "shared_selection_rule": "layermax" if attn_type == "ExactTopKLayerMaxSharedSink4CompOptimized" else "rank_major_union",
             "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in (
+        "magicpig_official_lsh_source_faithful",
+        "magicpig_official_lsh_budget_matched",
+        "magicpig_official_lsh_budget_matched_relaxed_collision_fill",
+    ):
+        variant = {
+            "magicpig_official_lsh_source_faithful": "source_faithful",
+            "magicpig_official_lsh_budget_matched": "budget_matched",
+            "magicpig_official_lsh_budget_matched_relaxed_collision_fill": "budget_matched_relaxed_collision_fill",
+        }[attn_type]
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "variant": variant,
+            "lsh_k": int(magicpig_lsh_k),
+            "lsh_l": int(magicpig_lsh_l),
+            "seed": int(magicpig_seed),
+            "sink_keep": int(magicpig_sink_keep),
+            "local_keep": int(magicpig_local_keep),
+            "gen_keep": int(magicpig_gen_keep),
+            "collision_threshold": int(magicpig_collision_threshold),
+            "fill_policy": (
+                "relaxed_collision_fill"
+                if attn_type == "magicpig_official_lsh_budget_matched_relaxed_collision_fill"
+                else "no_fill"
+            ),
+            "truncate_policy": "collision_count_desc_token_asc",
+            "budget_reference": "retro_default_visible_tokens" if variant != "source_faithful" else "source_faithful_variable_nnz",
+            "source_port_note": (
+                "MagicPIG official source-port candidate generation only; no AVX512/offload throughput path."
+            ),
         }
     
     if attn_type != "Full_Flash_Attn":
