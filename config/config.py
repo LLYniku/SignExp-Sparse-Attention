@@ -72,6 +72,58 @@ MAGICPIG_PHASE2MP3_CONFIGS = {
 }
 
 
+MAGICPIG_PHASE2MP4_STRICT_CONFIGS = {
+    "magicpig_system_strict_k10l150_no_full_no_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [],
+        "importance_correction": False,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_system_strict_k10l150_full016_no_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [0, 16],
+        "importance_correction": False,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_system_strict_k10l150_no_full_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [],
+        "importance_correction": True,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_system_strict_k10l150_full016_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [0, 16],
+        "importance_correction": True,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_hfref_strict_k10l150_no_full_no_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [],
+        "importance_correction": False,
+        "source_path": "official_hf_reference_secondary",
+    },
+    "magicpig_hfref_strict_k10l150_full016_no_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [0, 16],
+        "importance_correction": False,
+        "source_path": "official_hf_reference_secondary",
+    },
+    "magicpig_hfref_strict_k10l150_no_full_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [],
+        "importance_correction": True,
+        "source_path": "official_hf_reference_secondary",
+    },
+    "magicpig_hfref_strict_k10l150_full016_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [0, 16],
+        "importance_correction": True,
+        "source_path": "official_hf_reference_secondary",
+    },
+}
+
+
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
                         choices=[
@@ -95,10 +147,11 @@ def add_config_args(parser):
                             "magicpig_official_lsh_source_faithful",
                             "magicpig_official_lsh_budget_matched",
                             "magicpig_official_lsh_budget_matched_relaxed_collision_fill",
-                            "magicpig_source_faithful_k10l150_no_correction",
-                            "magicpig_source_faithful_k10l150_with_correction",
-                            *MAGICPIG_PHASE2MP3_CONFIGS.keys(),
-                        ], help="Attention method")
+	                            "magicpig_source_faithful_k10l150_no_correction",
+	                            "magicpig_source_faithful_k10l150_with_correction",
+	                            *MAGICPIG_PHASE2MP3_CONFIGS.keys(),
+	                            *MAGICPIG_PHASE2MP4_STRICT_CONFIGS.keys(),
+	                        ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
     parser.add_argument("--cache_ratio", type=float, default=0.0, help="Cache ratio for RetroInfer")
@@ -283,8 +336,14 @@ def generate_config(
             "shared_selection_rule": "layermax" if attn_type == "ExactTopKLayerMaxSharedSink4CompOptimized" else "rank_major_union",
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
-    elif attn_type in MAGICPIG_PHASE2MP3_CONFIGS:
-        method_config = MAGICPIG_PHASE2MP3_CONFIGS[attn_type]
+    elif attn_type in MAGICPIG_PHASE2MP3_CONFIGS or attn_type in MAGICPIG_PHASE2MP4_STRICT_CONFIGS:
+        is_mp4_strict = attn_type in MAGICPIG_PHASE2MP4_STRICT_CONFIGS
+        method_config = (
+            MAGICPIG_PHASE2MP4_STRICT_CONFIGS[attn_type]
+            if is_mp4_strict
+            else MAGICPIG_PHASE2MP3_CONFIGS[attn_type]
+        )
+        key_space = "official_centered_key" if is_mp4_strict else "raw_key"
         _config[attn_type] = {
             "method_name": attn_type,
             "retrieval_budget": retrieval_budget,
@@ -311,9 +370,30 @@ def generate_config(
             "truncate_policy": "unused_source_faithful_variable_nnz",
             "budget_reference": "source_faithful_variable_nnz_no_budget_match",
             "source_path": str(method_config["source_path"]),
+            "implementation_generation": "mp4_strict" if is_mp4_strict else "mp3_old",
+            "strict_alignment_status": (
+                "strict_source_aligned_centered_sparse_key_space"
+                if is_mp4_strict
+                else "known_mismatch_raw_sparse_logits_and_correction"
+            ),
+            "key_space_for_hash": "centered_prompt_middle_key",
+            "key_space_for_attention_logits": key_space,
+            "key_space_for_correction_dot": key_space,
+            "key_space_for_correction_norm": key_space,
+            "query_space_for_hash": "raw_query_l2_normalized",
+            "query_space_for_attention_logits": "raw_query",
+            "value_centering": "raw_value",
+            "fixed_tokens_corrected_or_not": "not_corrected",
             "source_port_note": (
-                "Phase2-MP3 paper-faithful MagicPIG source-port in isolated Retro native runner; "
-                "fixed sink/local/generated tokens plus LSH collision>=2 for prompt middle."
+                (
+                    "Phase2-MP4 strict MagicPIG source-port: source evidence aligns sparse attention "
+                    "logits and correction probability to centered key space."
+                )
+                if is_mp4_strict
+                else (
+                    "Phase2-MP3 paper-faithful MagicPIG source-port in isolated Retro native runner; "
+                    "fixed sink/local/generated tokens plus LSH collision>=2 for prompt middle."
+                )
             ),
         }
     elif attn_type in (

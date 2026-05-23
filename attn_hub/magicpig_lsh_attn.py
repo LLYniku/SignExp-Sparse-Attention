@@ -248,6 +248,22 @@ def _magicpig_importance_selection_weight(
     return selected_prob.clamp_min(0.0)
 
 
+def _magicpig_prompt_middle_avg(
+    key_group: torch.Tensor,
+    *,
+    prompt_len: int,
+    sink_keep: int,
+    local_keep: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    prompt_len = max(0, min(int(prompt_len), int(key_group.shape[0])))
+    offload_start = min(max(0, int(sink_keep)), prompt_len)
+    offload_end = max(offload_start, prompt_len - max(0, int(local_keep)))
+    if offload_end <= offload_start:
+        return torch.zeros((1, int(key_group.shape[-1])), dtype=dtype, device=key_group.device)
+    return key_group[offload_start:offload_end].to(dtype).mean(dim=0, keepdim=True)
+
+
 def _fixed_indices_source_faithful(cur_len: int, prompt_len: int, sink_keep: int, local_keep: int, gen_keep: int) -> list[int]:
     sink = list(range(min(int(sink_keep), int(cur_len))))
     local_start = max(int(sink_keep), int(prompt_len) - int(local_keep))
@@ -311,6 +327,30 @@ def _magicpig_runtime_stats(full_attn_cache, magicpig_config: dict) -> dict:
                     "importance_correction_scope", "official_offloaded_lsh_candidates_only"
                 )
             ),
+            "implementation_generation": str(magicpig_config.get("implementation_generation", "mp3_old")),
+            "source_path": str(magicpig_config.get("source_path", "")),
+            "key_space_for_hash": str(
+                magicpig_config.get("key_space_for_hash", "centered_prompt_middle_key")
+            ),
+            "key_space_for_attention_logits": str(
+                magicpig_config.get("key_space_for_attention_logits", "raw_key")
+            ),
+            "key_space_for_correction_dot": str(
+                magicpig_config.get("key_space_for_correction_dot", "raw_key")
+            ),
+            "key_space_for_correction_norm": str(
+                magicpig_config.get("key_space_for_correction_norm", "raw_key")
+            ),
+            "query_space_for_hash": str(
+                magicpig_config.get("query_space_for_hash", "raw_query_l2_normalized")
+            ),
+            "query_space_for_attention_logits": str(
+                magicpig_config.get("query_space_for_attention_logits", "raw_query")
+            ),
+            "value_centering": str(magicpig_config.get("value_centering", "raw_value")),
+            "fixed_tokens_corrected_or_not": str(
+                magicpig_config.get("fixed_tokens_corrected_or_not", "not_corrected")
+            ),
             "records": 0,
             "sparse_records": 0,
             "full_records": 0,
@@ -328,6 +368,9 @@ def _magicpig_runtime_stats(full_attn_cache, magicpig_config: dict) -> dict:
             "full_attention_layers_seen": [],
             "sparse_layers_seen": [],
             "projector_blocks_seen": [],
+            "first_sparse_layer_idx": None,
+            "first_sparse_layer_head_hashes": [],
+            "first_sparse_layer_head_visible_counts": [],
         }
         full_attn_cache.magicpig_runtime_stats = stats
     return stats
@@ -401,6 +444,18 @@ def _record_magicpig_sparse_runtime(
         )
         stats["min_visible_count"] = visible if stats["min_visible_count"] is None else min(stats["min_visible_count"], visible)
         stats["max_visible_count"] = visible if stats["max_visible_count"] is None else max(stats["max_visible_count"], visible)
+    if stats.get("first_sparse_layer_idx") is None:
+        stats["first_sparse_layer_idx"] = int(layer_idx)
+        stats["first_sparse_layer_head_hashes"] = [
+            str(metrics.get("selected_token_hash", ""))
+            for metrics in head_metrics
+            if metrics is not None
+        ]
+        stats["first_sparse_layer_head_visible_counts"] = [
+            int(metrics.get("final_total_visible", 0))
+            for metrics in head_metrics
+            if metrics is not None
+        ]
     _update_magicpig_runtime_avgs(stats)
 
 
@@ -470,6 +525,7 @@ def _select_magicpig_head(
             after_fill_count = int(selected.sum().item())
 
     final_count = int(selected.sum().item())
+    selected_ids = torch.nonzero(selected, as_tuple=False).squeeze(-1)
     return selected, {
         "fixed_keep_count": int(len(fixed_clean)),
         "official_lsh_candidate_count": official_lsh_count,
@@ -481,6 +537,7 @@ def _select_magicpig_head(
         "budget_delta": final_count - (int(target) if target is not None else final_count),
         "fill_policy": str(fill_policy),
         "truncate_policy": str(truncate_policy),
+        "selected_token_hash": _hash_indices(selected_ids),
     }
 
 
@@ -603,7 +660,6 @@ def magicpig_lsh_decode_attn(
     key_states_rep = _repeat_kv(key_states, heads_per_kv)
     head_dim = int(query_states.shape[-1])
     scale = 1.0 / math.sqrt(float(head_dim))
-    attn_scores = torch.matmul(query_states, key_states_rep.transpose(2, 3)) * scale
 
     k_bits = int(magicpig_config.get("lsh_k", 10))
     num_tables = int(magicpig_config.get("lsh_l", 150))
@@ -731,6 +787,31 @@ def magicpig_lsh_decode_attn(
                         "full_attention_layers": full_attention_layers,
                         "importance_correction": bool(importance_correction),
                         "importance_correction_scope": "offloaded_lsh_candidates_only",
+                        "implementation_generation": str(
+                            magicpig_config.get("implementation_generation", "mp3_old")
+                        ),
+                        "key_space_for_hash": str(
+                            magicpig_config.get("key_space_for_hash", "centered_prompt_middle_key")
+                        ),
+                        "key_space_for_attention_logits": str(
+                            magicpig_config.get("key_space_for_attention_logits", "raw_key")
+                        ),
+                        "key_space_for_correction_dot": str(
+                            magicpig_config.get("key_space_for_correction_dot", "raw_key")
+                        ),
+                        "key_space_for_correction_norm": str(
+                            magicpig_config.get("key_space_for_correction_norm", "raw_key")
+                        ),
+                        "query_space_for_hash": str(
+                            magicpig_config.get("query_space_for_hash", "raw_query_l2_normalized")
+                        ),
+                        "query_space_for_attention_logits": str(
+                            magicpig_config.get("query_space_for_attention_logits", "raw_query")
+                        ),
+                        "value_centering": str(magicpig_config.get("value_centering", "raw_value")),
+                        "fixed_tokens_corrected_or_not": str(
+                            magicpig_config.get("fixed_tokens_corrected_or_not", "not_corrected")
+                        ),
                         "importance_correction_candidate_count": (
                             int(correction_mask[head_idx].sum().item()) if importance_correction else 0
                         ),
@@ -747,9 +828,62 @@ def magicpig_lsh_decode_attn(
             head_metrics=head_metrics,
         )
 
+        key_space_for_attention = str(
+            magicpig_config.get("key_space_for_attention_logits", "raw_key")
+        )
+        key_space_for_correction_dot = str(
+            magicpig_config.get("key_space_for_correction_dot", key_space_for_attention)
+        )
+        key_space_for_correction_norm = str(
+            magicpig_config.get("key_space_for_correction_norm", key_space_for_correction_dot)
+        )
+        wants_centered_key = any(
+            x in {
+                "centered_key_all_sparse_tokens",
+                "official_centered_key",
+                "centered_by_prompt_middle_avg",
+            }
+            for x in (
+                key_space_for_attention,
+                key_space_for_correction_dot,
+                key_space_for_correction_norm,
+            )
+        )
+
+        centered_key_rep = None
+        if wants_centered_key:
+            centered_key = key_states[bdx : bdx + 1, :, :cur_len, :].clone()
+            for kv_head_idx in range(num_kv_heads):
+                avg_key = _magicpig_prompt_middle_avg(
+                    key_states[bdx, kv_head_idx, :cur_len, :],
+                    prompt_len=prompt_len,
+                    sink_keep=sink_keep,
+                    local_keep=local_keep,
+                    dtype=centered_key.dtype,
+                )
+                centered_key[0, kv_head_idx, :, :] = centered_key[0, kv_head_idx, :, :] - avg_key
+            centered_key_rep = _repeat_kv(centered_key, heads_per_kv)
+
+        raw_key_rep = key_states_rep[bdx : bdx + 1, :, :cur_len, :]
+        if key_space_for_attention in {
+            "centered_key_all_sparse_tokens",
+            "official_centered_key",
+            "centered_by_prompt_middle_avg",
+        }:
+            key_for_attention = centered_key_rep
+        elif key_space_for_attention == "raw_key":
+            key_for_attention = raw_key_rep
+        else:
+            raise ValueError(f"Unsupported MagicPIG attention key space: {key_space_for_attention}")
+
+        cur_attn = torch.matmul(
+            query_states[bdx : bdx + 1, :, :, :],
+            key_for_attention.transpose(2, 3),
+        ) * scale
+
         _record_magicpig_visible_audit(
             full_attn_cache=full_attn_cache,
-            attn_scores=attn_scores[bdx : bdx + 1, :, :, :cur_len],
+            attn_scores=cur_attn,
             selected_mask=selected_mask,
             layer_idx=layer_idx,
             prompt_len=prompt_len,
@@ -758,23 +892,50 @@ def magicpig_lsh_decode_attn(
             method_family=str(magicpig_config.get("method_name", f"magicpig_official_lsh_{variant}")),
             score_note=(
                 "MagicPIG official-source-port candidate generation: mean-centered prompt middle keys, "
-                "SimHash bucket collision threshold, fixed keep, and "
+                "SimHash bucket collision threshold, fixed keep, "
+                f"attention key space={key_space_for_attention}, and "
                 + (
-                    "official importance-corrected sparse softmax on offloaded LSH candidates."
+                    "importance-corrected sparse softmax on offloaded LSH candidates."
                     if importance_correction
                     else "standard sparse softmax on selected tokens."
                 )
             ),
         )
 
-        cur_attn = attn_scores[bdx : bdx + 1, :, :, :cur_len].clone()
         if importance_correction and correction_mask.any():
             cur_attn = cur_attn.to(torch.float32)
-            raw_dot = cur_attn / float(scale)
+            if key_space_for_correction_dot in {
+                "centered_key_all_sparse_tokens",
+                "official_centered_key",
+                "centered_by_prompt_middle_avg",
+            }:
+                key_for_correction_dot = centered_key_rep
+            elif key_space_for_correction_dot == "raw_key":
+                key_for_correction_dot = raw_key_rep
+            else:
+                raise ValueError(
+                    f"Unsupported MagicPIG correction-dot key space: {key_space_for_correction_dot}"
+                )
+            if key_space_for_correction_norm in {
+                "centered_key_all_sparse_tokens",
+                "official_centered_key",
+                "centered_by_prompt_middle_avg",
+            }:
+                key_for_correction_norm = centered_key_rep
+            elif key_space_for_correction_norm == "raw_key":
+                key_for_correction_norm = raw_key_rep
+            else:
+                raise ValueError(
+                    f"Unsupported MagicPIG correction-norm key space: {key_space_for_correction_norm}"
+                )
+            raw_dot = torch.matmul(
+                query_states[bdx : bdx + 1, :, :, :],
+                key_for_correction_dot.transpose(2, 3),
+            )
             selection_weight = _magicpig_importance_selection_weight(
                 raw_dot=raw_dot,
                 query_states=query_states[bdx : bdx + 1, :, :, :],
-                key_states=key_states_rep[bdx : bdx + 1, :, :cur_len, :],
+                key_states=key_for_correction_norm,
                 k_bits=k_bits,
                 num_tables=num_tables,
             )
