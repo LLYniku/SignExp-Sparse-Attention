@@ -478,6 +478,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                         if args.full_selector_probe and llm.last_full_selector_probe_summary is not None
                         else None
                     ),
+                    "magicpig_runtime_summary": getattr(llm, "last_magicpig_runtime_summary", None),
                 }, 
                 f, 
                 ensure_ascii=False

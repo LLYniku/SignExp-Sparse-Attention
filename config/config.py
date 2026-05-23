@@ -20,6 +20,58 @@ C10_SIGNEXP_SWEEP_CONFIGS = {
 }
 
 
+MAGICPIG_PHASE2MP3_CONFIGS = {
+    "magicpig_system_k10l150_no_full_no_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [],
+        "importance_correction": False,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_system_k10l150_full016_no_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [0, 16],
+        "importance_correction": False,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_system_k10l150_no_full_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [],
+        "importance_correction": True,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_system_k10l150_full016_corr": {
+        "random_projector_scope": "system_global_shared",
+        "full_attention_layers": [0, 16],
+        "importance_correction": True,
+        "source_path": "official_system_path_primary",
+    },
+    "magicpig_hfref_k10l150_no_full_no_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [],
+        "importance_correction": False,
+        "source_path": "official_hf_reference_secondary",
+    },
+    "magicpig_hfref_k10l150_full016_no_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [0, 16],
+        "importance_correction": False,
+        "source_path": "official_hf_reference_secondary",
+    },
+    "magicpig_hfref_k10l150_no_full_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [],
+        "importance_correction": True,
+        "source_path": "official_hf_reference_secondary",
+    },
+    "magicpig_hfref_k10l150_full016_corr": {
+        "random_projector_scope": "hfref_16layer_kvhead",
+        "full_attention_layers": [0, 16],
+        "importance_correction": True,
+        "source_path": "official_hf_reference_secondary",
+    },
+}
+
+
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
                         choices=[
@@ -45,6 +97,7 @@ def add_config_args(parser):
                             "magicpig_official_lsh_budget_matched_relaxed_collision_fill",
                             "magicpig_source_faithful_k10l150_no_correction",
                             "magicpig_source_faithful_k10l150_with_correction",
+                            *MAGICPIG_PHASE2MP3_CONFIGS.keys(),
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -229,6 +282,39 @@ def generate_config(
             "shared_selection": attn_type == "SharedExactTopKSink4CompOptimized",
             "shared_selection_rule": "layermax" if attn_type == "ExactTopKLayerMaxSharedSink4CompOptimized" else "rank_major_union",
             "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in MAGICPIG_PHASE2MP3_CONFIGS:
+        method_config = MAGICPIG_PHASE2MP3_CONFIGS[attn_type]
+        _config[attn_type] = {
+            "method_name": attn_type,
+            "retrieval_budget": retrieval_budget,
+            "variant": "source_faithful",
+            "lsh_k": 10,
+            "lsh_l": 150,
+            "seed": int(magicpig_seed),
+            "sink_keep": 4,
+            "local_keep": 64,
+            "gen_keep": 256,
+            "generation_buffer_source_default": 256,
+            "collision_threshold": 2,
+            "importance_correction": bool(method_config["importance_correction"]),
+            "importance_correction_eps": 1e-4,
+            "importance_correction_scope": "official_offloaded_lsh_candidates_only",
+            "random_projector_scope": str(method_config["random_projector_scope"]),
+            "full_attention_layers": [int(x) for x in method_config["full_attention_layers"]],
+            "hash_table_scope": "per_layer_request_kv_head_lsh_table",
+            "per_kv_head_hash_table": True,
+            "query_head_to_kv_head_mapping": (
+                "floor(query_head / (num_attention_heads / num_key_value_heads))"
+            ),
+            "fill_policy": "no_fill",
+            "truncate_policy": "unused_source_faithful_variable_nnz",
+            "budget_reference": "source_faithful_variable_nnz_no_budget_match",
+            "source_path": str(method_config["source_path"]),
+            "source_port_note": (
+                "Phase2-MP3 paper-faithful MagicPIG source-port in isolated Retro native runner; "
+                "fixed sink/local/generated tokens plus LSH collision>=2 for prompt middle."
+            ),
         }
     elif attn_type in (
         "magicpig_official_lsh_source_faithful",

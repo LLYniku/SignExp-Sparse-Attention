@@ -205,9 +205,10 @@ class LLM:
             outputs_ids.append(output_ids)
 
         decode_end = time.time()
+        decode_steps = max(len(outputs_ids) - 1, 1)
         print(colored(
-            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / (len(outputs_ids) - 1), 2)} ms/step), "
-            f"Throughput: {round(self.batch_size * (len(outputs_ids) - 1) / (decode_end - decode_start), 2)} tokens/s",
+            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / decode_steps, 2)} ms/step), "
+            f"Throughput: {round(self.batch_size * (len(outputs_ids) - 1) / max(decode_end - decode_start, 1e-9), 2)} tokens/s",
             'green'
         ))
 
@@ -260,6 +261,9 @@ class LLM:
         self.last_visible_audit_summary = None
         self.last_full_selector_audit_summary = None
         self.last_full_selector_probe_summary = None
+        self.last_magicpig_runtime_summary = None
+        if hasattr(self.kv_cache, "magicpig_runtime_stats"):
+            self.kv_cache.magicpig_runtime_stats = None
         budget_context = getattr(self, "budget_context", None)
         if (
             self.attention_type == "RetroInfer"
@@ -439,5 +443,6 @@ class LLM:
             self.last_full_selector_audit_summary = self.kv_cache.finalize_full_selector_audit_logging()
         if hasattr(self.kv_cache, "finalize_full_selector_probe_logging"):
             self.last_full_selector_probe_summary = self.kv_cache.finalize_full_selector_probe_logging()
+        self.last_magicpig_runtime_summary = getattr(self.kv_cache, "magicpig_runtime_stats", None)
 
         return outputs

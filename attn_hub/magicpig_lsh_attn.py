@@ -22,10 +22,36 @@ def _pack_simhash_bits(bits: torch.Tensor, k_bits: int) -> torch.Tensor:
     return (bits.to(torch.int16) * weights).sum(dim=-1).to(torch.int16)
 
 
-def _magicpig_hash_hyperplanes(full_attn_cache, *, device, dtype, head_dim: int, k_bits: int, num_tables: int, seed: int):
+def _magicpig_hash_hyperplanes(
+    full_attn_cache,
+    *,
+    device,
+    dtype,
+    head_dim: int,
+    k_bits: int,
+    num_tables: int,
+    seed: int,
+    scope: str = "system_global_shared",
+    layer_idx: int = 0,
+    num_kv_heads: int = 1,
+    kv_head_idx: int = 0,
+):
+    scope = str(scope)
     shape = (int(head_dim), int(k_bits) * int(num_tables))
     cache = getattr(full_attn_cache, "magicpig_hash_hyperplanes", None)
-    cache_key = (str(device), str(dtype), int(head_dim), int(k_bits), int(num_tables), int(seed))
+    block_idx = int(layer_idx) // 16
+    cache_key = (
+        str(scope),
+        str(device),
+        str(dtype),
+        int(head_dim),
+        int(k_bits),
+        int(num_tables),
+        int(seed),
+        int(num_kv_heads),
+        int(kv_head_idx),
+        int(block_idx),
+    )
     if cache is not None and cache_key in cache:
         return cache[cache_key]
     if cache is None:
@@ -33,9 +59,21 @@ def _magicpig_hash_hyperplanes(full_attn_cache, *, device, dtype, head_dim: int,
         full_attn_cache.magicpig_hash_hyperplanes = cache
     generator = torch.Generator(device="cpu")
     generator.manual_seed(int(seed))
-    # The official system path creates one random hyperplane matrix with torch.randn.
-    # We generate on CPU for deterministic source-port reproducibility across GPUs.
-    hyperplanes = torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=dtype)
+    if scope in ("system_global_shared", "system", "global_shared"):
+        # Official system path: one W matrix shared by layers and KV heads.
+        hyperplanes = torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=dtype)
+    elif scope in ("hfref_16layer_kvhead", "hf_reference_16layer_kvhead"):
+        # HF reference path: one matrix per 16-layer block and KV head.
+        hyperplanes_block = None
+        for _ in range(block_idx + 1):
+            hyperplanes_block = torch.randn(
+                (1, int(num_kv_heads), int(head_dim), int(k_bits) * int(num_tables)),
+                generator=generator,
+                dtype=torch.float32,
+            )
+        hyperplanes = hyperplanes_block[0, int(kv_head_idx)].to(device=device, dtype=dtype)
+    else:
+        raise ValueError(f"Unsupported MagicPIG random projector scope: {scope}")
     cache[cache_key] = hyperplanes
     return hyperplanes
 
@@ -107,6 +145,7 @@ def _get_magicpig_prompt_key_hash_cache(
     sink_keep: int,
     local_keep: int,
     hyperplanes: torch.Tensor,
+    hash_scope_tag: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Cache the prompt-middle key hash codes.
 
@@ -132,6 +171,7 @@ def _get_magicpig_prompt_key_hash_cache(
         int(num_tables),
         int(sink_keep),
         int(local_keep),
+        str(hash_scope_tag),
     )
     cache = getattr(full_attn_cache, "magicpig_prompt_key_hash_cache", None)
     if cache is None:
@@ -216,6 +256,152 @@ def _fixed_indices_source_faithful(cur_len: int, prompt_len: int, sink_keep: int
     keep_gen = min(int(gen_keep), generated_count)
     gen = list(range(int(cur_len) - keep_gen, int(cur_len))) if keep_gen > 0 else []
     return list(dict.fromkeys([x for x in sink + local + gen if 0 <= x < int(cur_len)]))
+
+
+def _fixed_keep_split_counts(cur_len: int, prompt_len: int, sink_keep: int, local_keep: int, gen_keep: int) -> dict:
+    sink = list(range(min(int(sink_keep), int(cur_len))))
+    local_start = max(int(sink_keep), int(prompt_len) - int(local_keep))
+    local = list(range(local_start, int(prompt_len))) if int(prompt_len) > local_start else []
+    generated_count = max(0, int(cur_len) - int(prompt_len))
+    keep_gen = min(int(gen_keep), generated_count)
+    gen = list(range(int(cur_len) - keep_gen, int(cur_len))) if keep_gen > 0 else []
+    return {
+        "fixed_sink_count": len([x for x in sink if 0 <= x < int(cur_len)]),
+        "fixed_local_count": len([x for x in local if 0 <= x < int(cur_len)]),
+        "fixed_generated_count": len([x for x in gen if 0 <= x < int(cur_len)]),
+    }
+
+
+def _append_unique(items: list, value) -> None:
+    if value not in items:
+        items.append(value)
+
+
+def _magicpig_runtime_stats(full_attn_cache, magicpig_config: dict) -> dict:
+    stats = getattr(full_attn_cache, "magicpig_runtime_stats", None)
+    if stats is None:
+        stats = {
+            "method_name": str(magicpig_config.get("method_name", "magicpig_lsh")),
+            "variant": str(magicpig_config.get("variant", "source_faithful")),
+            "random_projector_scope": str(
+                magicpig_config.get("random_projector_scope", "system_global_shared")
+            ),
+            "hash_table_scope": str(
+                magicpig_config.get("hash_table_scope", "per_layer_request_kv_head_lsh_table")
+            ),
+            "per_kv_head_hash_table": bool(magicpig_config.get("per_kv_head_hash_table", True)),
+            "query_head_to_kv_head_mapping": str(
+                magicpig_config.get(
+                    "query_head_to_kv_head_mapping",
+                    "floor(query_head / (num_attention_heads / num_key_value_heads))",
+                )
+            ),
+            "lsh_k": int(magicpig_config.get("lsh_k", 10)),
+            "lsh_l": int(magicpig_config.get("lsh_l", 150)),
+            "collision_threshold": int(magicpig_config.get("collision_threshold", 2)),
+            "sink_keep": int(magicpig_config.get("sink_keep", 4)),
+            "local_keep": int(magicpig_config.get("local_keep", 64)),
+            "gen_keep": int(magicpig_config.get("gen_keep", 256)),
+            "full_attention_layers_config": [
+                int(x) for x in magicpig_config.get("full_attention_layers", [])
+            ],
+            "importance_correction": bool(magicpig_config.get("importance_correction", False)),
+            "importance_correction_scope": str(
+                magicpig_config.get(
+                    "importance_correction_scope", "official_offloaded_lsh_candidates_only"
+                )
+            ),
+            "records": 0,
+            "sparse_records": 0,
+            "full_records": 0,
+            "sum_total_visible_count": 0,
+            "sum_sparse_visible_count": 0,
+            "sum_full_visible_count": 0,
+            "sum_lsh_candidate_count": 0,
+            "sum_fixed_keep_count": 0,
+            "sum_fixed_sink_count": 0,
+            "sum_fixed_local_count": 0,
+            "sum_fixed_generated_count": 0,
+            "sum_correction_candidate_count": 0,
+            "min_visible_count": None,
+            "max_visible_count": None,
+            "full_attention_layers_seen": [],
+            "sparse_layers_seen": [],
+            "projector_blocks_seen": [],
+        }
+        full_attn_cache.magicpig_runtime_stats = stats
+    return stats
+
+
+def _update_magicpig_runtime_avgs(stats: dict) -> None:
+    records = max(int(stats.get("records", 0)), 1)
+    sparse_records = max(int(stats.get("sparse_records", 0)), 1)
+    full_records = max(int(stats.get("full_records", 0)), 1)
+    stats["avg_total_visible_count"] = float(stats["sum_total_visible_count"]) / float(records)
+    stats["avg_sparse_visible_count"] = float(stats["sum_sparse_visible_count"]) / float(sparse_records)
+    stats["avg_full_visible_count"] = float(stats["sum_full_visible_count"]) / float(full_records)
+    stats["avg_lsh_candidate_count"] = float(stats["sum_lsh_candidate_count"]) / float(sparse_records)
+    stats["avg_fixed_keep_count"] = float(stats["sum_fixed_keep_count"]) / float(sparse_records)
+    stats["avg_fixed_sink_count"] = float(stats["sum_fixed_sink_count"]) / float(sparse_records)
+    stats["avg_fixed_local_count"] = float(stats["sum_fixed_local_count"]) / float(sparse_records)
+    stats["avg_fixed_generated_count"] = float(stats["sum_fixed_generated_count"]) / float(sparse_records)
+    stats["avg_correction_candidate_count"] = (
+        float(stats["sum_correction_candidate_count"]) / float(sparse_records)
+    )
+
+
+def _record_magicpig_full_runtime(
+    *,
+    full_attn_cache,
+    magicpig_config: dict,
+    layer_idx: int,
+    valid_len: torch.Tensor,
+    num_heads: int,
+) -> None:
+    stats = _magicpig_runtime_stats(full_attn_cache, magicpig_config)
+    _append_unique(stats["full_attention_layers_seen"], int(layer_idx))
+    records = int(valid_len.numel()) * int(num_heads)
+    visible_sum = int(valid_len.to(torch.int64).sum().item()) * int(num_heads)
+    stats["records"] += records
+    stats["full_records"] += records
+    stats["sum_total_visible_count"] += visible_sum
+    stats["sum_full_visible_count"] += visible_sum
+    for value in valid_len.detach().cpu().tolist():
+        count = int(value)
+        stats["min_visible_count"] = count if stats["min_visible_count"] is None else min(stats["min_visible_count"], count)
+        stats["max_visible_count"] = count if stats["max_visible_count"] is None else max(stats["max_visible_count"], count)
+    _update_magicpig_runtime_avgs(stats)
+
+
+def _record_magicpig_sparse_runtime(
+    *,
+    full_attn_cache,
+    magicpig_config: dict,
+    layer_idx: int,
+    head_metrics: list[dict],
+) -> None:
+    stats = _magicpig_runtime_stats(full_attn_cache, magicpig_config)
+    _append_unique(stats["sparse_layers_seen"], int(layer_idx))
+    _append_unique(stats["projector_blocks_seen"], int(layer_idx) // 16)
+    for metrics in head_metrics:
+        if metrics is None:
+            continue
+        visible = int(metrics.get("final_total_visible", 0))
+        stats["records"] += 1
+        stats["sparse_records"] += 1
+        stats["sum_total_visible_count"] += visible
+        stats["sum_sparse_visible_count"] += visible
+        stats["sum_lsh_candidate_count"] += int(metrics.get("official_lsh_candidate_count", 0))
+        stats["sum_fixed_keep_count"] += int(metrics.get("fixed_keep_count", 0))
+        stats["sum_fixed_sink_count"] += int(metrics.get("fixed_sink_count", 0))
+        stats["sum_fixed_local_count"] += int(metrics.get("fixed_local_count", 0))
+        stats["sum_fixed_generated_count"] += int(metrics.get("fixed_generated_count", 0))
+        stats["sum_correction_candidate_count"] += int(
+            metrics.get("importance_correction_candidate_count", 0)
+        )
+        stats["min_visible_count"] = visible if stats["min_visible_count"] is None else min(stats["min_visible_count"], visible)
+        stats["max_visible_count"] = visible if stats["max_visible_count"] is None else max(stats["max_visible_count"], visible)
+    _update_magicpig_runtime_avgs(stats)
 
 
 def _select_magicpig_head(
@@ -345,7 +531,7 @@ def _record_magicpig_visible_audit(
                 decode_step=step_idx,
                 layer_idx=layer_idx,
                 group_idx=head_idx,
-                kv_head_idx=head_idx,
+                kv_head_idx=int(metrics.get("kv_head_idx", head_idx)),
                 head_start=head_idx,
                 visible_tokens=int(token_ids.numel()),
                 selected_token_ids=[int(x) for x in token_ids.detach().cpu().tolist()],
@@ -372,20 +558,33 @@ def magicpig_lsh_decode_attn(
         else full_attn_cache.valid_length + 1
     )
     max_valid_len = int(valid_len.max().item()) if torch.is_tensor(valid_len) else int(valid_len)
+    bsz = int(query_states.shape[0])
+    num_heads_before_transpose = int(query_states.shape[2])
+
+    prompt_lengths = getattr(full_attn_cache, "prompt_length", None)
+    if prompt_lengths is None:
+        prompt_lengths = torch.full((bsz,), max_valid_len, dtype=torch.int32, device=query_states.device)
+    prompt_lengths = prompt_lengths.to(query_states.device)
+    valid_len = valid_len.to(query_states.device) if torch.is_tensor(valid_len) else torch.full(
+        (bsz,), int(valid_len), dtype=torch.int32, device=query_states.device
+    )
+
+    full_attention_layers = [int(x) for x in magicpig_config.get("full_attention_layers", [])]
+    if int(layer_idx) in full_attention_layers:
+        _record_magicpig_full_runtime(
+            full_attn_cache=full_attn_cache,
+            magicpig_config=magicpig_config,
+            layer_idx=layer_idx,
+            valid_len=valid_len,
+            num_heads=num_heads_before_transpose,
+        )
+        return full_decode_attn(query_states, key_states, value_states, layer_idx, full_attn_cache)
 
     variant = str(magicpig_config.get("variant", "source_faithful"))
     retrieval_ratio = float(magicpig_config.get("retrieval_budget", 0.018))
-    prompt_lengths_for_fallback = getattr(full_attn_cache, "prompt_length", None)
+    prompt_lengths_for_fallback = prompt_lengths
     if variant != "source_faithful" and prompt_lengths_for_fallback is not None:
-        prompt_lengths_for_fallback = prompt_lengths_for_fallback.to(
-            valid_len.device if torch.is_tensor(valid_len) else query_states.device
-        )
-        valid_len_for_fallback = valid_len if torch.is_tensor(valid_len) else torch.full(
-            (prompt_lengths_for_fallback.numel(),),
-            int(valid_len),
-            dtype=torch.int32,
-            device=prompt_lengths_for_fallback.device,
-        )
+        valid_len_for_fallback = valid_len
         if _all_rows_retro_default_full_fallback(
             prompt_lengths=prompt_lengths_for_fallback,
             valid_len=valid_len_for_fallback,
@@ -406,15 +605,6 @@ def magicpig_lsh_decode_attn(
     scale = 1.0 / math.sqrt(float(head_dim))
     attn_scores = torch.matmul(query_states, key_states_rep.transpose(2, 3)) * scale
 
-    bsz = int(query_states.shape[0])
-    prompt_lengths = getattr(full_attn_cache, "prompt_length", None)
-    if prompt_lengths is None:
-        prompt_lengths = torch.full((bsz,), max_valid_len, dtype=torch.int32, device=query_states.device)
-    prompt_lengths = prompt_lengths.to(query_states.device)
-    valid_len = valid_len.to(query_states.device) if torch.is_tensor(valid_len) else torch.full(
-        (bsz,), int(valid_len), dtype=torch.int32, device=query_states.device
-    )
-
     k_bits = int(magicpig_config.get("lsh_k", 10))
     num_tables = int(magicpig_config.get("lsh_l", 150))
     seed = int(magicpig_config.get("seed", 42))
@@ -426,15 +616,7 @@ def magicpig_lsh_decode_attn(
     truncate_policy = str(magicpig_config.get("truncate_policy", "collision_count_desc_token_asc"))
     importance_correction = bool(magicpig_config.get("importance_correction", False))
     importance_eps = float(magicpig_config.get("importance_correction_eps", 1e-4))
-    hyperplanes = _magicpig_hash_hyperplanes(
-        full_attn_cache,
-        device=query_states.device,
-        dtype=query_states.dtype,
-        head_dim=head_dim,
-        k_bits=k_bits,
-        num_tables=num_tables,
-        seed=seed,
-    )
+    projector_scope = str(magicpig_config.get("random_projector_scope", "system_global_shared"))
 
     output_rows = []
     for bdx in range(bsz):
@@ -458,12 +640,30 @@ def magicpig_lsh_decode_attn(
                     preserve_mode="retro_steady_gen",
                 )
             )
+        fixed_split_counts = _fixed_keep_split_counts(cur_len, prompt_len, sink_keep, local_keep, gen_keep)
 
         for kv_head_idx in range(num_kv_heads):
             head_start = kv_head_idx * heads_per_kv
             head_end = head_start + heads_per_kv
             q_group = query_states[bdx, head_start:head_end, 0, :]
             k_group = key_states[bdx, kv_head_idx, :cur_len, :]
+            hyperplanes = _magicpig_hash_hyperplanes(
+                full_attn_cache,
+                device=query_states.device,
+                dtype=query_states.dtype,
+                head_dim=head_dim,
+                k_bits=k_bits,
+                num_tables=num_tables,
+                seed=seed,
+                scope=projector_scope,
+                layer_idx=layer_idx,
+                num_kv_heads=num_kv_heads,
+                kv_head_idx=kv_head_idx,
+            )
+            hash_scope_tag = (
+                f"{projector_scope}:layer{int(layer_idx)}:"
+                f"block{int(layer_idx) // 16}:kv{int(kv_head_idx)}:seed{int(seed)}"
+            )
             key_code, candidate_ids, offload_start, offload_end = _get_magicpig_prompt_key_hash_cache(
                 full_attn_cache=full_attn_cache,
                 key_group=k_group,
@@ -476,6 +676,7 @@ def magicpig_lsh_decode_attn(
                 sink_keep=sink_keep,
                 local_keep=local_keep,
                 hyperplanes=hyperplanes,
+                hash_scope_tag=hash_scope_tag,
             )
             collision_counts = _magicpig_collision_counts_from_key_code(
                 query_group=q_group,
@@ -512,6 +713,22 @@ def magicpig_lsh_decode_attn(
                         "offload_end": int(offload_end),
                         "middle_token_count": int(max(0, offload_end - offload_start)),
                         "source_port_variant": variant,
+                        "method_name": str(magicpig_config.get("method_name", "magicpig_lsh")),
+                        "kv_head_idx": int(kv_head_idx),
+                        "query_head_idx": int(head_idx),
+                        "heads_per_kv": int(heads_per_kv),
+                        "query_to_kv_head_rule": "floor(query_head / heads_per_kv)",
+                        "random_projector_scope": projector_scope,
+                        "hash_scope_tag": hash_scope_tag,
+                        "hash_table_scope": str(
+                            magicpig_config.get(
+                                "hash_table_scope", "per_layer_request_kv_head_lsh_table"
+                            )
+                        ),
+                        "per_kv_head_hash_table": bool(
+                            magicpig_config.get("per_kv_head_hash_table", True)
+                        ),
+                        "full_attention_layers": full_attention_layers,
                         "importance_correction": bool(importance_correction),
                         "importance_correction_scope": "offloaded_lsh_candidates_only",
                         "importance_correction_candidate_count": (
@@ -519,8 +736,16 @@ def magicpig_lsh_decode_attn(
                         ),
                     }
                 )
+                metrics.update(fixed_split_counts)
                 metrics.update({f"budget_{k}": v for k, v in dict(budget_components).items()})
                 head_metrics[head_idx] = metrics
+
+        _record_magicpig_sparse_runtime(
+            full_attn_cache=full_attn_cache,
+            magicpig_config=magicpig_config,
+            layer_idx=layer_idx,
+            head_metrics=head_metrics,
+        )
 
         _record_magicpig_visible_audit(
             full_attn_cache=full_attn_cache,
@@ -530,7 +755,7 @@ def magicpig_lsh_decode_attn(
             prompt_len=prompt_len,
             generated_count=generated_count,
             head_metrics=head_metrics,
-            method_family=f"magicpig_official_lsh_{variant}",
+            method_family=str(magicpig_config.get("method_name", f"magicpig_official_lsh_{variant}")),
             score_note=(
                 "MagicPIG official-source-port candidate generation: mean-centered prompt middle keys, "
                 "SimHash bucket collision threshold, fixed keep, and "

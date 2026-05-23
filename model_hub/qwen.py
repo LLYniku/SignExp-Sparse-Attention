@@ -77,6 +77,14 @@ MAGICPIG_ATTN_TYPES = (
     'magicpig_official_lsh_budget_matched_relaxed_collision_fill',
     'magicpig_source_faithful_k10l150_no_correction',
     'magicpig_source_faithful_k10l150_with_correction',
+    'magicpig_system_k10l150_no_full_no_corr',
+    'magicpig_system_k10l150_full016_no_corr',
+    'magicpig_system_k10l150_no_full_corr',
+    'magicpig_system_k10l150_full016_corr',
+    'magicpig_hfref_k10l150_no_full_no_corr',
+    'magicpig_hfref_k10l150_full016_no_corr',
+    'magicpig_hfref_k10l150_no_full_corr',
+    'magicpig_hfref_k10l150_full016_corr',
 )
 FLASH_CACHE_ATTN_TYPES = ('Full_Flash_Attn',) + SIGNEXPGLOBAL_ATTN_TYPES + QUEST_ATTN_TYPES + EXACT_TOPK_ATTN_TYPES + MAGICPIG_ATTN_TYPES
 
