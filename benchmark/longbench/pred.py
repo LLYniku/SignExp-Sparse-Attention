@@ -416,6 +416,17 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
 
         output = llm.tokenizer.batch_decode(out, skip_special_tokens=True)
         pred = output[0]
+        generated_token_ids = [int(x) for x in out[0]]
+        eos_token_id = llm.tokenizer.eos_token_id
+        eos_generated = eos_token_id is not None and int(eos_token_id) in generated_token_ids
+        if args.stop_on_eos and eos_generated:
+            stop_reason = "eos"
+        elif args.stop_on_eos and len(generated_token_ids) < int(max_new_tokens):
+            stop_reason = "eos_not_returned_by_runner_inferred"
+        elif len(generated_token_ids) >= int(max_new_tokens):
+            stop_reason = "max_new_tokens"
+        else:
+            stop_reason = "stopped_before_max_without_eos"
         
         torch.cuda.empty_cache()
         
@@ -429,6 +440,14 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "all_classes": json_obj["all_classes"], 
                     "length": json_obj["length"],
                     "sample_id": sample_id,
+                    "generated_token_count": len(generated_token_ids),
+                    "output_char_count": len(pred),
+                    "eos_generated": bool(eos_generated),
+                    "stop_reason": stop_reason,
+                    "stop_on_eos": bool(args.stop_on_eos),
+                    "max_new_tokens": int(max_new_tokens),
+                    "max_new_tokens_override": int(args.max_new_tokens_override),
+                    "eos_token_id": int(eos_token_id) if eos_token_id is not None else None,
                     "budget_summary": llm.last_budget_summary if args.extract_budget_stats else None,
                     "topk_overlap_summary_file": (
                         llm.last_topk_overlap_summary.get("summary_file")

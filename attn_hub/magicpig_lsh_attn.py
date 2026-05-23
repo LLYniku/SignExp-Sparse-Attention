@@ -181,6 +181,33 @@ def _hash_indices(indices: torch.Tensor) -> str:
     return hashlib.sha256(arr.tobytes()).hexdigest()[:16]
 
 
+def _magicpig_importance_selection_weight(
+    *,
+    raw_dot: torch.Tensor,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    k_bits: int,
+    num_tables: int,
+) -> torch.Tensor:
+    """MagicPIG source importance-correction selection probability.
+
+    Official sparse_attention/test.py applies:
+      cos = qk / (||q|| * ||k||)
+      p = 1 - arccos(cos) / pi
+      selected_prob = 1 - (1 - p**K)**L - L * (1 - p**K)**(L - 1) * p**K
+    and subtracts log(selected_prob + 1e-4) from selected offloaded logits.
+    """
+    q_norm = query_states.to(torch.float32).norm(p=2, dim=-1, keepdim=True).clamp_min(1e-6)
+    k_norm = key_states.to(torch.float32).norm(p=2, dim=-1).unsqueeze(2).clamp_min(1e-6)
+    cosine = (raw_dot / (q_norm * k_norm)).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+    collision_prob = (1.0 - torch.arccos(cosine) / math.pi).clamp(0.0, 1.0)
+    table_hit_prob = collision_prob.pow(int(k_bits))
+    miss_prob = (1.0 - table_hit_prob).clamp(0.0, 1.0)
+    selected_prob = 1.0 - miss_prob.pow(int(num_tables))
+    selected_prob = selected_prob - float(num_tables) * miss_prob.pow(max(int(num_tables) - 1, 0)) * table_hit_prob
+    return selected_prob.clamp_min(0.0)
+
+
 def _fixed_indices_source_faithful(cur_len: int, prompt_len: int, sink_keep: int, local_keep: int, gen_keep: int) -> list[int]:
     sink = list(range(min(int(sink_keep), int(cur_len))))
     local_start = max(int(sink_keep), int(prompt_len) - int(local_keep))
@@ -397,6 +424,8 @@ def magicpig_lsh_decode_attn(
     threshold = int(magicpig_config.get("collision_threshold", 2))
     fill_policy = str(magicpig_config.get("fill_policy", "no_fill"))
     truncate_policy = str(magicpig_config.get("truncate_policy", "collision_count_desc_token_asc"))
+    importance_correction = bool(magicpig_config.get("importance_correction", False))
+    importance_eps = float(magicpig_config.get("importance_correction_eps", 1e-4))
     hyperplanes = _magicpig_hash_hyperplanes(
         full_attn_cache,
         device=query_states.device,
@@ -407,13 +436,13 @@ def magicpig_lsh_decode_attn(
         seed=seed,
     )
 
-    min_value = torch.tensor(torch.finfo(attn_scores.dtype).min, dtype=attn_scores.dtype, device=attn_scores.device)
     output_rows = []
     for bdx in range(bsz):
         cur_len = int(valid_len[bdx].item())
         prompt_len = max(0, min(int(prompt_lengths[bdx].item()), cur_len))
         generated_count = max(0, cur_len - prompt_len)
         selected_mask = torch.zeros((num_heads, cur_len), dtype=torch.bool, device=query_states.device)
+        correction_mask = torch.zeros((num_heads, cur_len), dtype=torch.bool, device=query_states.device)
         head_metrics = [None for _ in range(num_heads)]
 
         if variant == "source_faithful":
@@ -467,6 +496,13 @@ def magicpig_lsh_decode_attn(
                     truncate_policy=truncate_policy,
                 )
                 selected_mask[head_idx] = selected
+                if importance_correction and candidate_ids.numel() > 0 and collision_counts.numel() > 0:
+                    official_mask = collision_counts[local_head] >= int(threshold)
+                    if official_mask.any():
+                        correction_ids = candidate_ids[official_mask]
+                        correction_ids = correction_ids[selected[correction_ids]]
+                        if correction_ids.numel() > 0:
+                            correction_mask[head_idx, correction_ids] = True
                 metrics.update(
                     {
                         "lsh_k": k_bits,
@@ -476,6 +512,11 @@ def magicpig_lsh_decode_attn(
                         "offload_end": int(offload_end),
                         "middle_token_count": int(max(0, offload_end - offload_start)),
                         "source_port_variant": variant,
+                        "importance_correction": bool(importance_correction),
+                        "importance_correction_scope": "offloaded_lsh_candidates_only",
+                        "importance_correction_candidate_count": (
+                            int(correction_mask[head_idx].sum().item()) if importance_correction else 0
+                        ),
                     }
                 )
                 metrics.update({f"budget_{k}": v for k, v in dict(budget_components).items()})
@@ -492,12 +533,32 @@ def magicpig_lsh_decode_attn(
             method_family=f"magicpig_official_lsh_{variant}",
             score_note=(
                 "MagicPIG official-source-port candidate generation: mean-centered prompt middle keys, "
-                "SimHash bucket collision threshold, fixed keep, and standard sparse softmax on selected tokens."
+                "SimHash bucket collision threshold, fixed keep, and "
+                + (
+                    "official importance-corrected sparse softmax on offloaded LSH candidates."
+                    if importance_correction
+                    else "standard sparse softmax on selected tokens."
+                )
             ),
         )
 
         cur_attn = attn_scores[bdx : bdx + 1, :, :, :cur_len].clone()
+        if importance_correction and correction_mask.any():
+            cur_attn = cur_attn.to(torch.float32)
+            raw_dot = cur_attn / float(scale)
+            selection_weight = _magicpig_importance_selection_weight(
+                raw_dot=raw_dot,
+                query_states=query_states[bdx : bdx + 1, :, :, :],
+                key_states=key_states_rep[bdx : bdx + 1, :, :cur_len, :],
+                k_bits=k_bits,
+                num_tables=num_tables,
+            )
+            correction_view = correction_mask.unsqueeze(0).unsqueeze(2)
+            cur_attn[correction_view] = cur_attn[correction_view] - torch.log(
+                selection_weight[correction_view] + importance_eps
+            )
         cur_mask = selected_mask.unsqueeze(0).unsqueeze(2)
+        min_value = torch.tensor(torch.finfo(cur_attn.dtype).min, dtype=cur_attn.dtype, device=cur_attn.device)
         cur_attn[~cur_mask] = min_value
         cur_probs = F.softmax(cur_attn, dim=-1, dtype=torch.float32).to(query_states.dtype)
         cur_value = value_states_rep[bdx : bdx + 1, :, :cur_len, :]

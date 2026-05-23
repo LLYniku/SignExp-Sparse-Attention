@@ -43,6 +43,8 @@ def add_config_args(parser):
                             "magicpig_official_lsh_source_faithful",
                             "magicpig_official_lsh_budget_matched",
                             "magicpig_official_lsh_budget_matched_relaxed_collision_fill",
+                            "magicpig_source_faithful_k10l150_no_correction",
+                            "magicpig_source_faithful_k10l150_with_correction",
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -232,22 +234,33 @@ def generate_config(
         "magicpig_official_lsh_source_faithful",
         "magicpig_official_lsh_budget_matched",
         "magicpig_official_lsh_budget_matched_relaxed_collision_fill",
+        "magicpig_source_faithful_k10l150_no_correction",
+        "magicpig_source_faithful_k10l150_with_correction",
     ):
         variant = {
             "magicpig_official_lsh_source_faithful": "source_faithful",
             "magicpig_official_lsh_budget_matched": "budget_matched",
             "magicpig_official_lsh_budget_matched_relaxed_collision_fill": "budget_matched_relaxed_collision_fill",
+            "magicpig_source_faithful_k10l150_no_correction": "source_faithful",
+            "magicpig_source_faithful_k10l150_with_correction": "source_faithful",
         }[attn_type]
+        fixed_k10l150 = attn_type in (
+            "magicpig_source_faithful_k10l150_no_correction",
+            "magicpig_source_faithful_k10l150_with_correction",
+        )
         _config[attn_type] = {
             "retrieval_budget": retrieval_budget,
             "variant": variant,
-            "lsh_k": int(magicpig_lsh_k),
-            "lsh_l": int(magicpig_lsh_l),
+            "lsh_k": 10 if fixed_k10l150 else int(magicpig_lsh_k),
+            "lsh_l": 150 if fixed_k10l150 else int(magicpig_lsh_l),
             "seed": int(magicpig_seed),
             "sink_keep": int(magicpig_sink_keep),
             "local_keep": int(magicpig_local_keep),
             "gen_keep": int(magicpig_gen_keep),
             "collision_threshold": int(magicpig_collision_threshold),
+            "importance_correction": attn_type == "magicpig_source_faithful_k10l150_with_correction",
+            "importance_correction_eps": 1e-4,
+            "importance_correction_scope": "official_offloaded_lsh_candidates_only",
             "fill_policy": (
                 "relaxed_collision_fill"
                 if attn_type == "magicpig_official_lsh_budget_matched_relaxed_collision_fill"
