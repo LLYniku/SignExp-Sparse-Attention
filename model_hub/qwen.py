@@ -10,8 +10,6 @@ from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_cache_gpu
 from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      signexpglobal_no_static_decode_attn, signexpglobal_no_static_optimized_decode_attn, \
                      signexpglobal_sink4_comp_optimized_decode_attn, signexpglobal_steady_optimized_decode_attn, \
-                     signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn, \
-                     signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn, \
                      signexpglobal_sink4_comp_perhead_optimized_decode_attn, \
                      signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn, \
                      signexpglobal_sink4_comp_extra_to_retrieval_optimized_decode_attn, \
@@ -23,33 +21,11 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
 from .xattn_thresholds import qwen_25_7b_8_thresholds, qwen_25_72b_8_thresholds
 from .minfer_patterns import qwen_25_7b_best_patterns, qwen_25_72b_best_patterns
 
-SIGNEXP_HYBRID_ALPHA_ATTN_TYPES = (
-    'SignExpHybridSharedAlpha0p00Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p05Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p10Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p15Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p20Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p25Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p30Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p35Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p40Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p45Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p55Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p60Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p65Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p70Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p80Sink4CompOptimized',
-    'SignExpHybridSharedAlpha0p90Sink4CompOptimized',
-    'SignExpHybridSharedAlpha1p00Sink4CompOptimized',
-)
-
 SIGNEXPGLOBAL_ATTN_TYPES = (
     'SignExpGlobalNoStatic',
     'SignExpGlobalNoStaticOptimized',
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
-    *SIGNEXP_HYBRID_ALPHA_ATTN_TYPES,
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
@@ -59,7 +35,6 @@ SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES = (
     'SignExpGlobalNoStaticOptimized',
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
-    *SIGNEXP_HYBRID_ALPHA_ATTN_TYPES,
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
@@ -431,11 +406,6 @@ class QwenModel(LLM):
             )
         elif self.attention_type == 'SignExpGlobalSink4CompOptimized':
             attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
-                query_states, key_states, value_states, layer_idx,
-                self.kv_cache, self.signexpglobal_config
-            )
-        elif self.attention_type in SIGNEXP_HYBRID_ALPHA_ATTN_TYPES:
-            attn_out = signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signexpglobal_config
             )

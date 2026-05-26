@@ -3,29 +3,6 @@ from pathlib import Path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 
-SIGNEXP_HYBRID_ALPHA_VALUES = {
-    "SignExpHybridSharedAlpha0p00Sink4CompOptimized": 0.00,
-    "SignExpHybridSharedAlpha0p05Sink4CompOptimized": 0.05,
-    "SignExpHybridSharedAlpha0p10Sink4CompOptimized": 0.10,
-    "SignExpHybridSharedAlpha0p15Sink4CompOptimized": 0.15,
-    "SignExpHybridSharedAlpha0p20Sink4CompOptimized": 0.20,
-    "SignExpHybridSharedAlpha0p25Sink4CompOptimized": 0.25,
-    "SignExpHybridSharedAlpha0p30Sink4CompOptimized": 0.30,
-    "SignExpHybridSharedAlpha0p35Sink4CompOptimized": 0.35,
-    "SignExpHybridSharedAlpha0p40Sink4CompOptimized": 0.40,
-    "SignExpHybridSharedAlpha0p45Sink4CompOptimized": 0.45,
-    "SignExpHybridSharedAlpha0p50Sink4CompOptimized": 0.50,
-    "SignExpHybridSharedAlpha0p55Sink4CompOptimized": 0.55,
-    "SignExpHybridSharedAlpha0p60Sink4CompOptimized": 0.60,
-    "SignExpHybridSharedAlpha0p65Sink4CompOptimized": 0.65,
-    "SignExpHybridSharedAlpha0p70Sink4CompOptimized": 0.70,
-    "SignExpHybridSharedAlpha0p80Sink4CompOptimized": 0.80,
-    "SignExpHybridSharedAlpha0p90Sink4CompOptimized": 0.90,
-    "SignExpHybridSharedAlpha1p00Sink4CompOptimized": 1.00,
-}
-SIGNEXP_HYBRID_ALPHA_ATTN_TYPES = tuple(SIGNEXP_HYBRID_ALPHA_VALUES)
-
-
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
                         choices=[
@@ -35,7 +12,6 @@ def add_config_args(parser):
                             "SignExpGlobalNoStaticOptimized",
                             "SignExpGlobalSteadyOptimized",
                             "SignExpGlobalSink4CompOptimized",
-                            *SIGNEXP_HYBRID_ALPHA_ATTN_TYPES,
                             "SignExpGlobalSink4CompPerHeadOptimized",
                             "SignExpGlobalSteady64ExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompExtraToRetrievalOptimized",
@@ -129,25 +105,21 @@ def generate_config(
         "SignExpGlobalNoStaticOptimized",
         "SignExpGlobalSteadyOptimized",
         "SignExpGlobalSink4CompOptimized",
-        *SIGNEXP_HYBRID_ALPHA_ATTN_TYPES,
         "SignExpGlobalSink4CompPerHeadOptimized",
         "SignExpGlobalSteady64ExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
     ):
-        if attn_type in SIGNEXP_HYBRID_ALPHA_VALUES:
-            preserve_mode = "retro_sink4_comp_gen"
-        else:
-            preserve_mode = {
-                "SignExpGlobalNoStatic": "retro_no_static_gen",
-                "SignExpGlobalNoStaticOptimized": "retro_no_static_gen",
-                "SignExpGlobalSteadyOptimized": "retro_steady_gen",
-                "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
-                "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
-                "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
-                "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
-                "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized": "retro_sink4_comp_perhead_extra_retrieval",
-            }[attn_type]
+        preserve_mode = {
+            "SignExpGlobalNoStatic": "retro_no_static_gen",
+            "SignExpGlobalNoStaticOptimized": "retro_no_static_gen",
+            "SignExpGlobalSteadyOptimized": "retro_steady_gen",
+            "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
+            "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
+            "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
+            "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
+            "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized": "retro_sink4_comp_perhead_extra_retrieval",
+        }[attn_type]
         optimized = attn_type != "SignExpGlobalNoStatic"
         extra_to_retrieval_types = {
             "SignExpGlobalSteady64ExtraToRetrievalOptimized",
@@ -163,8 +135,6 @@ def generate_config(
             "optimized": optimized,
             "precompute_signexp_key_cache": optimized,
             "exact_impl": "compact" if optimized else "masked_full",
-            "shared_selection_rule": "hybrid" if attn_type in SIGNEXP_HYBRID_ALPHA_VALUES else "rank_major_union",
-            "selector_alpha": SIGNEXP_HYBRID_ALPHA_VALUES.get(attn_type, 0.75),
             "retro_default_budget_match": bool(
                 retro_default_budget_match or attn_type in extra_to_retrieval_types
             ),

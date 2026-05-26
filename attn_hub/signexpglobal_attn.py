@@ -394,91 +394,6 @@ def _build_shared_topk_indices(
     return torch.stack(selected, dim=0).to(torch.long)
 
 
-def _build_score_topk_indices(
-    token_scores: torch.Tensor,
-    token_budget: int,
-    forced_indices: list[int],
-    *,
-    sort_indices: bool = True,
-) -> torch.Tensor:
-    bsz, kv_seq_len = token_scores.shape
-    k = min(int(token_budget), int(kv_seq_len))
-    if k <= 0:
-        return torch.empty((bsz, 0), dtype=torch.long, device=token_scores.device)
-
-    forced_indices = list(dict.fromkeys(int(i) for i in forced_indices if 0 <= int(i) < kv_seq_len))
-    forced_tensor = None
-    if forced_indices:
-        forced_tensor = torch.tensor(forced_indices, dtype=torch.long, device=token_scores.device)
-    remaining_k = max(0, k - len(forced_indices))
-
-    scores_for_topk = token_scores
-    if forced_tensor is not None and forced_tensor.numel() > 0:
-        scores_for_topk = token_scores.clone()
-        scores_for_topk[:, forced_tensor] = torch.finfo(scores_for_topk.dtype).min
-    if remaining_k > 0:
-        top_idx = torch.topk(scores_for_topk, k=remaining_k, dim=-1).indices
-    else:
-        top_idx = torch.empty((bsz, 0), dtype=torch.long, device=token_scores.device)
-
-    selected = []
-    for bdx in range(bsz):
-        if forced_tensor is not None and forced_tensor.numel() > 0:
-            row = torch.cat([forced_tensor, top_idx[bdx]])
-        else:
-            row = top_idx[bdx]
-        if int(row.numel()) != k:
-            raise RuntimeError(
-                f"score top-k failed to build exact shared budget: expected {k}, got {int(row.numel())}"
-            )
-        if sort_indices:
-            row = torch.sort(row).values
-        selected.append(row)
-    return torch.stack(selected, dim=0).to(torch.long)
-
-
-def _build_hybrid_topk_indices(
-    scores: torch.Tensor,
-    token_budget: int,
-    forced_indices: list[int],
-    alpha: float,
-    *,
-    sort_indices: bool = True,
-) -> torch.Tensor:
-    bsz, _num_heads, _, kv_seq_len = scores.shape
-    k = min(int(token_budget), int(kv_seq_len))
-    forced_clean = list(dict.fromkeys(int(i) for i in forced_indices if 0 <= int(i) < kv_seq_len))
-    retrieval_k = max(0, k - len(forced_clean))
-    if retrieval_k <= 0:
-        zeros = torch.zeros((bsz, kv_seq_len), dtype=torch.float32, device=scores.device)
-        return _build_score_topk_indices(zeros, k, forced_clean, sort_indices=sort_indices)
-
-    first_k = max(0, min(retrieval_k, int(math.floor(float(alpha) * retrieval_k))))
-    if first_k > 0:
-        first_idx = _build_shared_topk_indices(
-            scores,
-            len(forced_clean) + first_k,
-            forced_clean,
-            sort_indices=False,
-        )
-    else:
-        forced_tensor = torch.tensor(forced_clean, dtype=torch.long, device=scores.device)
-        first_idx = forced_tensor[None, :].expand(bsz, -1)
-
-    layer_scores = scores[:, :, 0, :].to(torch.float32).max(dim=1).values
-    selected = []
-    for bdx in range(bsz):
-        forced_plus_first = [int(x) for x in first_idx[bdx].detach().cpu().tolist()]
-        row = _build_score_topk_indices(
-            layer_scores[bdx : bdx + 1],
-            k,
-            forced_plus_first,
-            sort_indices=sort_indices,
-        )[0]
-        selected.append(row)
-    return torch.stack(selected, dim=0).to(torch.long)
-
-
 def _sanitize_name(name: str) -> str:
     return str(name).replace("/", "-").replace("\\", "-").replace(" ", "_")
 
@@ -929,22 +844,12 @@ def _signexpglobal_optimized_decode_attn(
             selected_idx = torch.arange(cur_len, dtype=torch.long, device=query_states.device)
         else:
             cur_scores = signexp_scores[bdx : bdx + 1, :, :, :cur_len]
-            selector_rule = str(signexpglobal_config.get("shared_selection_rule", "rank_major_union"))
-            if selector_rule == "hybrid":
-                selected_idx = _build_hybrid_topk_indices(
-                    cur_scores,
-                    effective_budget,
-                    forced_indices,
-                    float(signexpglobal_config.get("selector_alpha", 0.50)),
-                    sort_indices=True,
-                )[0]
-            else:
-                selected_idx = _build_shared_topk_indices(
-                    cur_scores,
-                    effective_budget,
-                    forced_indices,
-                    sort_indices=True,
-                )[0]
+            selected_idx = _build_shared_topk_indices(
+                cur_scores,
+                effective_budget,
+                forced_indices,
+                sort_indices=True,
+            )[0]
 
         gen_count = max(0, cur_len - prompt_len)
         sample_ids = signexpglobal_config.get("sample_ids")
@@ -964,14 +869,7 @@ def _signexpglobal_optimized_decode_attn(
         )
 
         cur_scores = signexp_scores[bdx : bdx + 1, :, :, :cur_len]
-        selector_rule = str(signexpglobal_config.get("shared_selection_rule", "rank_major_union"))
-        if selector_rule == "hybrid":
-            score_note = (
-                "weights are exact full softmax over the current kv sequence for "
-                f"SignExpHybridShared alpha={float(signexpglobal_config.get('selector_alpha', 0.50))}"
-            )
-        else:
-            score_note = "weights are exact full softmax over the current kv sequence for the shared SignExpGlobal token set"
+        score_note = "weights are exact full softmax over the current kv sequence for the shared SignExpGlobal token set"
         if budget_components is not None:
             score_note += (
                 "; retro_default_budget_match "
@@ -1063,49 +961,6 @@ def signexpglobal_sink4_comp_optimized_decode_attn(
         layer_idx,
         full_attn_cache,
         signexpglobal_config,
-        preserve_mode="retro_sink4_comp_gen",
-    )
-
-
-def signexpglobal_hybrid_shared_alpha0p50_sink4_comp_optimized_decode_attn(
-    query_states,
-    key_states,
-    value_states,
-    layer_idx,
-    full_attn_cache,
-    signexpglobal_config,
-):
-    patched_config = dict(signexpglobal_config)
-    patched_config["shared_selection_rule"] = "hybrid"
-    patched_config["selector_alpha"] = 0.50
-    return signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn(
-        query_states,
-        key_states,
-        value_states,
-        layer_idx,
-        full_attn_cache,
-        patched_config,
-    )
-
-
-def signexpglobal_hybrid_shared_sink4_comp_optimized_decode_attn(
-    query_states,
-    key_states,
-    value_states,
-    layer_idx,
-    full_attn_cache,
-    signexpglobal_config,
-):
-    patched_config = dict(signexpglobal_config)
-    patched_config["shared_selection_rule"] = "hybrid"
-    patched_config["selector_alpha"] = float(patched_config.get("selector_alpha", 0.50))
-    return _signexpglobal_optimized_decode_attn(
-        query_states,
-        key_states,
-        value_states,
-        layer_idx,
-        full_attn_cache,
-        patched_config,
         preserve_mode="retro_sink4_comp_gen",
     )
 

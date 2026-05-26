@@ -495,6 +495,7 @@ class NativeSelectorProbeRecorder:
     consistency: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
     timing: dict[str, dict[str, float]] = field(default_factory=dict)
     overhead: dict[str, dict[str, Any]] = field(default_factory=dict)
+    selected_rank_records: list[dict[str, Any]] = field(default_factory=list)
     _timed_records: int = 0
 
     def _bucket(self, selector: str, multiplier: float, layer_idx: int | None = None) -> dict[str, float]:
@@ -550,6 +551,55 @@ class NativeSelectorProbeRecorder:
             elapsed_us=float(elapsed_us),
             candidate_tokens=int(candidate_tokens),
             query_heads=int(query_heads),
+        )
+
+    def _record_selected_rank(
+        self,
+        *,
+        selector: str,
+        multiplier: float,
+        decode_step: int,
+        layer_idx: int,
+        head_idx: int,
+        candidate_idx: torch.Tensor,
+        probs: torch.Tensor,
+        exact_set_mask: torch.Tensor,
+        fixed_sink_idx: torch.Tensor,
+    ) -> None:
+        keep_selectors = {
+            "exact_topk_perhead",
+            "retro_no_est_visible",
+            "signonly",
+            "signexp_fp16_b2",
+            "signexp_fp16_b3",
+            "signexp_fp16_b4",
+        }
+        if selector not in keep_selectors or float(multiplier) != 1.0:
+            return
+        if len(self.selected_rank_records) >= 8192:
+            return
+        if candidate_idx.numel() <= 0:
+            return
+        candidate_idx = candidate_idx.detach().to(torch.long)
+        masses = probs.index_select(0, candidate_idx).detach().to(torch.float32)
+        exact_hits = exact_set_mask.index_select(0, candidate_idx).detach().to(torch.bool)
+        fixed = torch.zeros_like(candidate_idx, dtype=torch.bool)
+        if fixed_sink_idx.numel() > 0:
+            fixed_mask = torch.zeros_like(exact_set_mask, dtype=torch.bool)
+            fixed_mask.index_fill_(0, fixed_sink_idx.to(torch.long), True)
+            fixed = fixed_mask.index_select(0, candidate_idx)
+        self.selected_rank_records.append(
+            {
+                "selector": selector,
+                "multiplier": "1x",
+                "decode_step": int(decode_step),
+                "layer": int(layer_idx),
+                "head": int(head_idx),
+                "token_ids": [int(x) for x in candidate_idx[:512].cpu().tolist()],
+                "full_attention_masses": [float(x) for x in masses[:512].cpu().tolist()],
+                "is_exact_topk": [bool(x) for x in exact_hits[:512].cpu().tolist()],
+                "is_fixed_sink": [bool(x) for x in fixed[:512].cpu().tolist()],
+            }
         )
 
     def _add_lut_compare_scores(
@@ -787,6 +837,17 @@ class NativeSelectorProbeRecorder:
                 )
                 exact_set_mask.index_fill_(0, exact_idx, True)
                 exact_topk_mass = float(probs[head].index_select(0, exact_idx).sum().item())
+                self._record_selected_rank(
+                    selector="exact_topk_perhead",
+                    multiplier=1.0,
+                    decode_step=decode_step,
+                    layer_idx=layer_idx,
+                    head_idx=global_head_idx,
+                    candidate_idx=exact_idx,
+                    probs=probs[head],
+                    exact_set_mask=exact_set_mask,
+                    fixed_sink_idx=fixed_sink_idx,
+                )
 
                 exact_top1 = miss_reference_idx[:1]
                 exact_top8 = miss_reference_idx[: min(8, miss_reference_idx.numel())]
@@ -890,6 +951,17 @@ class NativeSelectorProbeRecorder:
                             global_head_idx,
                         ),
                         retro_metrics,
+                    )
+                    self._record_selected_rank(
+                        selector="retro_no_est_visible",
+                        multiplier=1.0,
+                        decode_step=decode_step,
+                        layer_idx=layer_idx,
+                        head_idx=global_head_idx,
+                        candidate_idx=retro_candidate_idx,
+                        probs=probs[head],
+                        exact_set_mask=exact_set_mask,
+                        fixed_sink_idx=fixed_sink_idx,
                     )
 
                 for selector, scores in selector_scores.items():
@@ -1028,6 +1100,17 @@ class NativeSelectorProbeRecorder:
                                 global_head_idx,
                             ),
                             metrics,
+                        )
+                        self._record_selected_rank(
+                            selector=selector,
+                            multiplier=multiplier,
+                            decode_step=decode_step,
+                            layer_idx=layer_idx,
+                            head_idx=global_head_idx,
+                            candidate_idx=candidate_idx,
+                            probs=probs[head],
+                            exact_set_mask=exact_set_mask,
+                            fixed_sink_idx=fixed_sink_idx,
                         )
                         if baseline_prompt_scores is not None:
                             if self.fixed_sink_keep > 0:
@@ -1250,6 +1333,7 @@ class NativeSelectorProbeRecorder:
                 name: dict(values)
                 for name, values in sorted(self.overhead.items())
             },
+            "selected_rank_records": self.selected_rank_records,
             "extra": self.extra,
         }
         sample_path = os.path.join(raw_dir, f"sid{int(self.sample_id)}_selector_probe_summary.json")
