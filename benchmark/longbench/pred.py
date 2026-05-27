@@ -64,6 +64,107 @@ FULL_SELECTOR_METHOD_SPECS = {
     },
 }
 
+ANSWER_ORACLE_ATTN_TYPES = {
+    "AnswerOracleLowMassShared",
+    "AnswerOracleHighMassNonanswerShared",
+    "AnswerOracleRandomMatchedShared",
+}
+
+
+def normalize_answers(answers) -> list[str]:
+    if answers is None:
+        return []
+    if isinstance(answers, str):
+        return [answers]
+    normalized = []
+    for answer in answers:
+        if isinstance(answer, str):
+            normalized.append(answer)
+        elif isinstance(answer, (list, tuple)):
+            normalized.extend(str(x) for x in answer if str(x))
+        elif answer is not None:
+            normalized.append(str(answer))
+    return [x for x in normalized if x]
+
+
+def locate_answer_token_positions(tokenizer, prompt: str, answers) -> dict:
+    answer_strings = normalize_answers(answers)
+    matches = []
+    for answer in answer_strings:
+        start = 0
+        while True:
+            idx = prompt.find(answer, start)
+            if idx < 0:
+                break
+            matches.append(
+                {
+                    "answer": answer,
+                    "char_start": int(idx),
+                    "char_end": int(idx + len(answer)),
+                }
+            )
+            start = idx + max(len(answer), 1)
+    if not matches:
+        prompt_lower = prompt.lower()
+        for answer in answer_strings:
+            answer_lower = answer.lower()
+            idx = prompt_lower.find(answer_lower)
+            if idx >= 0:
+                matches.append(
+                    {
+                        "answer": answer,
+                        "char_start": int(idx),
+                        "char_end": int(idx + len(answer)),
+                        "casefold_match": True,
+                    }
+                )
+                break
+    if not matches:
+        raise RuntimeError(f"Could not align any gold answer in prompt: {answer_strings}")
+
+    chosen = matches[0]
+    char_start = int(chosen["char_start"])
+    char_end = int(chosen["char_end"])
+    try:
+        encoded = tokenizer(prompt, return_offsets_mapping=True, add_special_tokens=True)
+        alignment_method = "offset_mapping"
+        offsets = encoded["offset_mapping"]
+        input_ids = encoded["input_ids"]
+        answer_positions = []
+        answer_token_ids = []
+        for pos, span in enumerate(offsets):
+            start, end = int(span[0]), int(span[1])
+            if end <= start:
+                continue
+            if start < char_end and end > char_start:
+                answer_positions.append(int(pos))
+                answer_token_ids.append(int(input_ids[pos]))
+    except Exception:
+        prefix_ids = tokenizer(prompt[:char_start], add_special_tokens=True)["input_ids"]
+        answer_ids = tokenizer(prompt[char_start:char_end], add_special_tokens=False)["input_ids"]
+        start_pos = len(prefix_ids)
+        answer_positions = list(range(start_pos, start_pos + len(answer_ids)))
+        answer_token_ids = [int(x) for x in answer_ids]
+        alignment_method = "prefix_fallback"
+
+    if not answer_positions:
+        raise RuntimeError(f"Gold answer matched chars {char_start}:{char_end}, but no tokenizer positions were found")
+    return {
+        "answers": answer_strings,
+        "chosen_answer": chosen["answer"],
+        "exact_match_count": int(len(matches)),
+        "char_start": char_start,
+        "char_end": char_end,
+        "answer_positions": answer_positions,
+        "answer_token_ids": answer_token_ids,
+        "answer_token_text": [
+            tokenizer.decode([token_id], skip_special_tokens=False)
+            for token_id in answer_token_ids
+        ],
+        "alignment_method": alignment_method,
+        "all_matches": matches,
+    }
+
 
 def parse_full_selector_methods(value: str) -> list[str]:
     value = str(value or "all").strip()
@@ -208,6 +309,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
     for local_idx, json_obj in enumerate(tqdm(data)):
         sample_id = int(json_obj.get("_audit_sample_id", sample_offset + local_idx))
         prompt = prompt_format.format(**json_obj)
+        answer_alignment = None
 
         inputs = llm.tokenizer([prompt], return_tensors="pt", padding=True)
         input_ids = inputs.input_ids
@@ -226,6 +328,23 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             quest_gen_keep=args.quest_gen_keep,
             retro_default_budget_match=args.retro_default_budget_match,
         )
+        if attn_type in ANSWER_ORACLE_ATTN_TYPES:
+            answer_alignment = locate_answer_token_positions(
+                llm.tokenizer,
+                prompt,
+                json_obj.get("answers"),
+            )
+            oracle_config = attn_config.setdefault(attn_type, {})
+            oracle_config.update(
+                {
+                    "answer_positions": answer_alignment["answer_positions"],
+                    "answer_alignment": answer_alignment,
+                    "dataset": dataset_name,
+                    "model_name": model_name,
+                    "sample_id": sample_id,
+                    "sample_ids": [sample_id],
+                }
+            )
         if args.signexp_layer_step_log and attn_type.startswith("SignExpGlobal"):
             signexp_config = attn_config.setdefault(attn_type, {})
             signexp_config.update(
@@ -330,6 +449,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "all_classes": json_obj.get("all_classes"),
                     "target_steps": target_steps,
                     "visible_audit_compact": bool(args.visible_audit_compact),
+                    "answer_alignment": answer_alignment,
                 },
             }
         llm.full_selector_audit_context = None
@@ -439,6 +559,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                         if args.visible_audit and llm.last_visible_audit_summary is not None
                         else None
                     ),
+                    "answer_alignment": answer_alignment,
                     "full_selector_audit_summary_files": (
                         {
                             name: summary.get("audit_file")

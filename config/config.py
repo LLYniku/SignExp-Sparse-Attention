@@ -20,6 +20,9 @@ def add_config_args(parser):
                             "ExactTopKOptimized",
                             "ExactTopKSink4CompOptimized",
                             "SharedExactTopKSink4CompOptimized",
+                            "AnswerOracleLowMassShared",
+                            "AnswerOracleHighMassNonanswerShared",
+                            "AnswerOracleRandomMatchedShared",
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -170,6 +173,28 @@ def generate_config(
                 else "retro_retrieval_tokens_plus_retro_steady_static_count"
             ),
             "shared_selection": attn_type == "SharedExactTopKSink4CompOptimized",
+            "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in (
+        "AnswerOracleLowMassShared",
+        "AnswerOracleHighMassNonanswerShared",
+        "AnswerOracleRandomMatchedShared",
+    ):
+        oracle_mode = {
+            "AnswerOracleLowMassShared": "lowmass",
+            "AnswerOracleHighMassNonanswerShared": "highmass",
+            "AnswerOracleRandomMatchedShared": "random",
+        }[attn_type]
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "gen_keep": signexp_gen_keep,
+            "preserve_mode": "retro_sink4_comp_gen",
+            "static_compensation": "retro_steady_prompt_static_count",
+            "budget_reference": "Native SignExpGlobalSink4CompOptimized",
+            "oracle_mode": oracle_mode,
+            "random_seed": 20260527,
+            "answer_positions": [],
+            "answer_alignment": {},
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
     

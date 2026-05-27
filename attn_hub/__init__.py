@@ -17,6 +17,11 @@ from .exact_topk_attn import (
     exact_topk_sink4_comp_optimized_decode_attn,
     shared_exact_topk_sink4_comp_optimized_decode_attn,
 )
+from .answer_oracle_attn import (
+    answer_oracle_lowmass_shared_decode_attn,
+    answer_oracle_highmass_nonanswer_shared_decode_attn,
+    answer_oracle_random_matched_shared_decode_attn,
+)
 
 try:
     from .minfer import prefill_minfer

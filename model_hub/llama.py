@@ -16,6 +16,9 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      quest_native_like_lastpage_decode_attn, exact_topk_optimized_decode_attn, \
                      exact_topk_sink4_comp_optimized_decode_attn, \
                      shared_exact_topk_sink4_comp_optimized_decode_attn, \
+                     answer_oracle_lowmass_shared_decode_attn, \
+                     answer_oracle_highmass_nonanswer_shared_decode_attn, \
+                     answer_oracle_random_matched_shared_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import llama_31_8b_8_thresholds, llama_3_8b_8_thresholds
 from .minfer_patterns import llama_31_8b_best_patterns, llama_3_8b_best_patterns
@@ -45,7 +48,18 @@ EXACT_TOPK_ATTN_TYPES = (
     'ExactTopKSink4CompOptimized',
     'SharedExactTopKSink4CompOptimized',
 )
-FLASH_CACHE_ATTN_TYPES = ('Full_Flash_Attn',) + SIGNEXPGLOBAL_ATTN_TYPES + QUEST_ATTN_TYPES + EXACT_TOPK_ATTN_TYPES
+ANSWER_ORACLE_ATTN_TYPES = (
+    'AnswerOracleLowMassShared',
+    'AnswerOracleHighMassNonanswerShared',
+    'AnswerOracleRandomMatchedShared',
+)
+FLASH_CACHE_ATTN_TYPES = (
+    ('Full_Flash_Attn',)
+    + SIGNEXPGLOBAL_ATTN_TYPES
+    + QUEST_ATTN_TYPES
+    + EXACT_TOPK_ATTN_TYPES
+    + ANSWER_ORACLE_ATTN_TYPES
+)
 
 
 class LlamaLayer:
@@ -241,6 +255,14 @@ class LlamaModel(LLM):
                     for device_idx in self.kv_cache.device_list
                 }
                 self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in ANSWER_ORACLE_ATTN_TYPES:
+                self.answer_oracle_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
         elif self.attention_type == 'RetroInfer':
             retroinfer_config = llama_config.get(self.attention_type)
 
@@ -404,6 +426,21 @@ class LlamaModel(LLM):
             attn_out = shared_exact_topk_sink4_comp_optimized_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.exact_topk_config
+            )
+        elif self.attention_type == 'AnswerOracleLowMassShared':
+            attn_out = answer_oracle_lowmass_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleHighMassNonanswerShared':
+            attn_out = answer_oracle_highmass_nonanswer_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomMatchedShared':
+            attn_out = answer_oracle_random_matched_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
             )
         elif self.attention_type == 'RetroInfer':
             attn_out = retroinfer_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
