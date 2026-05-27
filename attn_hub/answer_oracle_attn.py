@@ -173,6 +173,96 @@ def _build_vectorized_low_or_high_oracle_masks(
     return selected, role_by_head, rank_by_head
 
 
+def _build_answer_share_max_shared_masks(
+    *,
+    probs: torch.Tensor,
+    prompt_len: int,
+    cur_len: int,
+    effective_budget: int,
+    forced_indices: list[int],
+    answer_positions: list[int],
+    mode: str,
+    meanmax_lambda: float,
+) -> tuple[torch.Tensor, list[dict[int, str]], list[dict[int, int]], dict[str, dict[int, float]]]:
+    if mode not in {"sum_min", "meanmax_min"}:
+        raise ValueError(f"Unsupported answer-share oracle mode: {mode}")
+
+    forced = {int(x) for x in forced_indices if 0 <= int(x) < int(cur_len)}
+    answer = {int(x) for x in answer_positions if 0 <= int(x) < int(prompt_len)}
+    base = set(forced) | set(answer)
+    if int(effective_budget) < len(base):
+        raise RuntimeError(
+            f"answer-share oracle budget too small: effective_budget={effective_budget}, "
+            f"fixed+answer={len(base)}"
+        )
+
+    num_heads = int(probs.shape[0])
+    selected_one = torch.zeros((int(cur_len),), dtype=torch.bool, device=probs.device)
+    if base:
+        base_tensor = torch.tensor(sorted(base), dtype=torch.long, device=probs.device)
+        selected_one.index_fill_(0, base_tensor, True)
+
+    candidate_mask = torch.zeros((int(cur_len),), dtype=torch.bool, device=probs.device)
+    if prompt_len > 0:
+        candidate_mask[: int(prompt_len)] = True
+    if base:
+        candidate_mask[base_tensor] = False
+
+    head_sum = probs[:, : int(cur_len)].sum(dim=0)
+    head_mean = probs[:, : int(cur_len)].mean(dim=0)
+    head_max = probs[:, : int(cur_len)].max(dim=0).values
+    if mode == "sum_min":
+        selector_cost = head_sum.clone()
+        filler_role = "lowest_sum_mass"
+    else:
+        selector_cost = head_mean + float(meanmax_lambda) * head_max
+        filler_role = "lowest_meanmax_mass"
+
+    filler_k = int(effective_budget) - len(base)
+    chosen_list: list[int] = []
+    if filler_k > 0:
+        candidate_count = int(candidate_mask.sum().item())
+        if candidate_count <= 0:
+            raise RuntimeError("answer-share oracle has no candidate tokens for filler selection")
+        k = min(int(filler_k), int(candidate_count))
+        masked_cost = selector_cost.clone()
+        masked_cost[~candidate_mask] = float("inf")
+        chosen = torch.topk(masked_cost, k=k, largest=False, sorted=True).indices
+        selected_one.index_fill_(0, chosen, True)
+        chosen_list = [int(x) for x in chosen.detach().cpu().tolist()]
+
+    selected = selected_one.unsqueeze(0).expand(num_heads, -1).clone()
+    shared_roles: dict[int, str] = {}
+    shared_ranks: dict[int, int] = {}
+    for pos in forced:
+        shared_roles[pos] = "fixed"
+        shared_ranks[pos] = 0
+    for pos in answer:
+        shared_roles[pos] = "answer"
+        shared_ranks[pos] = 0
+    for rank, pos in enumerate(chosen_list, start=1):
+        shared_roles[int(pos)] = filler_role
+        shared_ranks[int(pos)] = rank
+
+    selected_positions = torch.nonzero(selected_one, as_tuple=False).squeeze(-1)
+    cost_maps: dict[str, dict[int, float]] = {
+        "sum": {},
+        "mean": {},
+        "max": {},
+        "selector": {},
+    }
+    for pos in selected_positions.detach().cpu().tolist():
+        pos = int(pos)
+        cost_maps["sum"][pos] = float(head_sum[pos].item())
+        cost_maps["mean"][pos] = float(head_mean[pos].item())
+        cost_maps["max"][pos] = float(head_max[pos].item())
+        cost_maps["selector"][pos] = float(selector_cost[pos].item())
+
+    role_by_head = [dict(shared_roles) for _ in range(num_heads)]
+    rank_by_head = [dict(shared_ranks) for _ in range(num_heads)]
+    return selected, role_by_head, rank_by_head, cost_maps
+
+
 def _record_answer_oracle_visible_audit(
     *,
     full_attn_cache,
@@ -188,6 +278,7 @@ def _record_answer_oracle_visible_audit(
     answer_positions: list[int],
     mode: str,
     score_note: str,
+    cost_maps: dict[str, dict[int, float]] | None = None,
 ) -> None:
     recorder = getattr(full_attn_cache, "visible_audit_recorder", None)
     step_idx = max(0, int(generated_count) - 1)
@@ -202,6 +293,8 @@ def _record_answer_oracle_visible_audit(
             "lowmass": "lowmass_filler",
             "highmass": "highmass_filler",
             "random": "random_filler",
+            "sum_min": "lowest_sum_mass",
+            "meanmax_min": "lowest_meanmax_mass",
         }[mode]
         for head_idx in range(probs.shape[0]):
             mask = selected_mask[head_idx].to(torch.bool)
@@ -231,6 +324,31 @@ def _record_answer_oracle_visible_audit(
                 for i, role in enumerate(roles)
                 if role == filler_role
             ]
+            fixed_mass = float(
+                sum(
+                    float(weights[i].item())
+                    for i, role in enumerate(roles)
+                    if role == "fixed"
+                )
+            )
+            filler_mass = float(sum(filler_weights))
+            cost_maps = cost_maps or {}
+            selected_cost_sum = [
+                float(cost_maps.get("sum", {}).get(pos, 0.0))
+                for pos in token_list
+            ]
+            selected_cost_mean = [
+                float(cost_maps.get("mean", {}).get(pos, 0.0))
+                for pos in token_list
+            ]
+            selected_cost_max = [
+                float(cost_maps.get("max", {}).get(pos, 0.0))
+                for pos in token_list
+            ]
+            selected_selector_cost = [
+                float(cost_maps.get("selector", {}).get(pos, 0.0))
+                for pos in token_list
+            ]
             recorder.record(
                 method_family=f"answer_oracle_{mode}_shared",
                 decode_step=step_idx,
@@ -253,12 +371,19 @@ def _record_answer_oracle_visible_audit(
                     "answer_count": int(sum(1 for pos in token_list if pos in answer)),
                     "fixed_count": int(sum(1 for role in roles if role == "fixed")),
                     "filler_count": int(sum(1 for role in roles if role == filler_role)),
+                    "duplicate_count": 0,
                     "answer_mass": answer_mass,
+                    "fixed_mass": fixed_mass,
+                    "filler_mass": filler_mass,
                     "ans_mass_share": answer_mass / selected_softmax_mass if selected_softmax_mass > 0 else 0.0,
                     "filler_mean_attn": sum(filler_weights) / len(filler_weights) if filler_weights else 0.0,
                     "filler_max_attn": max(filler_weights) if filler_weights else 0.0,
                     "selected_token_oracle_roles": roles,
                     "selected_token_oracle_ranks": ranks,
+                    "selected_token_cost_sum_heads": selected_cost_sum,
+                    "selected_token_cost_mean_heads": selected_cost_mean,
+                    "selected_token_cost_max_heads": selected_cost_max,
+                    "selected_token_selector_cost": selected_selector_cost,
                     "oracle_mode": str(mode),
                 },
             )
@@ -331,6 +456,7 @@ def _answer_oracle_decode_attn(
     gen_keep = int(oracle_config.get("gen_keep", 1024))
     preserve_mode = str(oracle_config.get("preserve_mode", "retro_sink4_comp_gen"))
     random_seed = int(oracle_config.get("random_seed", 20260527))
+    meanmax_lambda = float(oracle_config.get("meanmax_lambda", 1.0))
 
     answer_positions_by_sample = oracle_config.get("answer_positions_by_sample")
     if answer_positions_by_sample is None:
@@ -377,7 +503,19 @@ def _answer_oracle_decode_attn(
 
         cur_scores = attn_scores[bdx : bdx + 1, :, :, :cur_len]
         full_probs = F.softmax(cur_scores[0, :, 0].to(torch.float32), dim=-1)
-        if mode in {"lowmass", "highmass"}:
+        cost_maps = None
+        if mode in {"sum_min", "meanmax_min"}:
+            selected_mask, role_by_head, rank_by_head, cost_maps = _build_answer_share_max_shared_masks(
+                probs=full_probs,
+                prompt_len=prompt_len,
+                cur_len=cur_len,
+                effective_budget=int(effective_budget),
+                forced_indices=forced_indices,
+                answer_positions=answer_positions,
+                mode=mode,
+                meanmax_lambda=meanmax_lambda,
+            )
+        elif mode in {"lowmass", "highmass"}:
             selected_mask, role_by_head, rank_by_head = _build_vectorized_low_or_high_oracle_masks(
                 probs=full_probs,
                 prompt_len=prompt_len,
@@ -426,6 +564,7 @@ def _answer_oracle_decode_attn(
                 f"answer oracle {mode}: force gold answer tokens, match SignExpGlobalSink4CompOptimized visible count, "
                 "and fill remaining prompt budget by full-attention probability."
             ),
+            cost_maps=cost_maps,
         )
 
         masked_scores = cur_scores.clone()
@@ -473,4 +612,32 @@ def answer_oracle_random_matched_shared_decode_attn(
 ):
     return _answer_oracle_decode_attn(
         query_states, key_states, value_states, layer_idx, full_attn_cache, oracle_config, "random"
+    )
+
+
+def answer_share_sum_min_shared_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    oracle_config,
+):
+    return _answer_oracle_decode_attn(
+        query_states, key_states, value_states, layer_idx, full_attn_cache, oracle_config, "sum_min"
+    )
+
+
+def answer_share_mean_max_min_shared_lam1p00_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    oracle_config,
+):
+    config = dict(oracle_config or {})
+    config["meanmax_lambda"] = float(config.get("meanmax_lambda", 1.0))
+    return _answer_oracle_decode_attn(
+        query_states, key_states, value_states, layer_idx, full_attn_cache, config, "meanmax_min"
     )

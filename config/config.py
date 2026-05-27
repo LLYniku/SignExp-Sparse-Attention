@@ -23,6 +23,8 @@ def add_config_args(parser):
                             "AnswerOracleLowMassShared",
                             "AnswerOracleHighMassNonanswerShared",
                             "AnswerOracleRandomMatchedShared",
+                            "AnswerShareSumMinShared",
+                            "AnswerShareMeanMaxMinSharedLam1p00",
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -179,11 +181,15 @@ def generate_config(
         "AnswerOracleLowMassShared",
         "AnswerOracleHighMassNonanswerShared",
         "AnswerOracleRandomMatchedShared",
+        "AnswerShareSumMinShared",
+        "AnswerShareMeanMaxMinSharedLam1p00",
     ):
         oracle_mode = {
             "AnswerOracleLowMassShared": "lowmass",
             "AnswerOracleHighMassNonanswerShared": "highmass",
             "AnswerOracleRandomMatchedShared": "random",
+            "AnswerShareSumMinShared": "sum_min",
+            "AnswerShareMeanMaxMinSharedLam1p00": "meanmax_min",
         }[attn_type]
         _config[attn_type] = {
             "retrieval_budget": retrieval_budget,
@@ -192,6 +198,7 @@ def generate_config(
             "static_compensation": "retro_steady_prompt_static_count",
             "budget_reference": "Native SignExpGlobalSink4CompOptimized",
             "oracle_mode": oracle_mode,
+            "meanmax_lambda": 1.0,
             "random_seed": 20260527,
             "answer_positions": [],
             "answer_alignment": {},

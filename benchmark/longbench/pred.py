@@ -68,6 +68,8 @@ ANSWER_ORACLE_ATTN_TYPES = {
     "AnswerOracleLowMassShared",
     "AnswerOracleHighMassNonanswerShared",
     "AnswerOracleRandomMatchedShared",
+    "AnswerShareSumMinShared",
+    "AnswerShareMeanMaxMinSharedLam1p00",
 }
 
 

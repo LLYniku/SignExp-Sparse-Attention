@@ -20,6 +20,8 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      answer_oracle_lowmass_shared_decode_attn, \
                      answer_oracle_highmass_nonanswer_shared_decode_attn, \
                      answer_oracle_random_matched_shared_decode_attn, \
+                     answer_share_sum_min_shared_decode_attn, \
+                     answer_share_mean_max_min_shared_lam1p00_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import qwen_25_7b_8_thresholds, qwen_25_72b_8_thresholds
 from .minfer_patterns import qwen_25_7b_best_patterns, qwen_25_72b_best_patterns
@@ -53,6 +55,8 @@ ANSWER_ORACLE_ATTN_TYPES = (
     'AnswerOracleLowMassShared',
     'AnswerOracleHighMassNonanswerShared',
     'AnswerOracleRandomMatchedShared',
+    'AnswerShareSumMinShared',
+    'AnswerShareMeanMaxMinSharedLam1p00',
 )
 FLASH_CACHE_ATTN_TYPES = (
     ('Full_Flash_Attn',)
@@ -483,6 +487,16 @@ class QwenModel(LLM):
             )
         elif self.attention_type == 'AnswerOracleRandomMatchedShared':
             attn_out = answer_oracle_random_matched_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerShareSumMinShared':
+            attn_out = answer_share_sum_min_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerShareMeanMaxMinSharedLam1p00':
+            attn_out = answer_share_mean_max_min_shared_lam1p00_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.answer_oracle_config
             )
