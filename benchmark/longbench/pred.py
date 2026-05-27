@@ -6,6 +6,7 @@ from tqdm import tqdm
 import numpy as np
 import random
 import argparse
+import math
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.append(PROJECT_ROOT)
@@ -165,6 +166,39 @@ def locate_answer_token_positions(tokenizer, prompt: str, answers) -> dict:
         ],
         "alignment_method": alignment_method,
         "all_matches": matches,
+    }
+
+
+def build_c21_token_priors(tokenizer, input_ids: torch.Tensor) -> dict[str, list[float]]:
+    ids = [int(x) for x in input_ids.detach().cpu().tolist()]
+    counts: dict[int, int] = {}
+    for token_id in ids:
+        counts[token_id] = counts.get(token_id, 0) + 1
+    noise_prior: list[float] = []
+    generic_prior: list[float] = []
+    for token_id in ids:
+        text = tokenizer.decode([token_id], skip_special_tokens=False)
+        stripped = text.strip()
+        noise = 0.0
+        if not stripped:
+            noise += 1.5
+        if stripped and all(not ch.isalnum() for ch in stripped):
+            noise += 1.2
+        if stripped.isdigit():
+            noise += 0.8
+        if len(stripped) == 1 and not stripped.isalnum():
+            noise += 0.6
+        if stripped.lower() in {"title", "passage", "question", "answer", "context"}:
+            noise += 0.5
+        freq = counts.get(token_id, 1)
+        generic = math.log1p(float(freq))
+        if freq >= 3:
+            noise += min(2.0, math.log(float(freq)))
+        noise_prior.append(float(noise))
+        generic_prior.append(float(generic))
+    return {
+        "noise_prior": noise_prior,
+        "generic_prior": generic_prior,
     }
 
 
@@ -331,13 +365,35 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             quest_chunk_size=args.quest_chunk_size,
             quest_gen_keep=args.quest_gen_keep,
             retro_default_budget_match=args.retro_default_budget_match,
+            c21_selector_rule=args.c21_selector_rule,
+            c21_selector_alpha=args.c21_selector_alpha,
+            c21_selector_beta=args.c21_selector_beta,
+            c21_selector_gamma=args.c21_selector_gamma,
+            c21_selector_anchor_frac=args.c21_selector_anchor_frac,
+            c21_selector_halo_width=args.c21_selector_halo_width,
+            c21_selector_use_idf=args.c21_selector_use_idf,
+            c21_signexp_score_mode=args.c21_signexp_score_mode,
         )
-        if attn_type in ANSWER_ORACLE_ATTN_TYPES:
+        if args.visible_audit or attn_type in ANSWER_ORACLE_ATTN_TYPES:
             answer_alignment = locate_answer_token_positions(
                 llm.tokenizer,
                 prompt,
                 json_obj.get("answers"),
             )
+        if attn_type == "SignExpC21SweepSink4CompOptimized":
+            priors = build_c21_token_priors(llm.tokenizer, input_ids[0])
+            signexp_config = attn_config.setdefault(attn_type, {})
+            signexp_config.update(
+                {
+                    "selector_noise_prior_by_sample": [priors["noise_prior"]],
+                    "selector_generic_prior_by_sample": [priors["generic_prior"]],
+                    "dataset": dataset_name,
+                    "model_name": model_name,
+                    "sample_id": sample_id,
+                    "sample_ids": [sample_id],
+                }
+            )
+        if attn_type in ANSWER_ORACLE_ATTN_TYPES:
             oracle_config = attn_config.setdefault(attn_type, {})
             oracle_config.update(
                 {

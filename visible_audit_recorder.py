@@ -64,13 +64,23 @@ class VisibleTokenAuditRecorder:
         token_types = [str(x) for x in selected_token_types]
         token_weights = [float(x) for x in selected_token_weights_mean]
         prompt_len = int(self.prompt_tokens)
+        answer_positions = []
+        answer_alignment = self.extra.get("answer_alignment") if isinstance(self.extra, dict) else None
+        if isinstance(answer_alignment, dict):
+            answer_positions = _safe_int_list(answer_alignment.get("answer_positions") or [])
+        answer_set = {int(x) for x in answer_positions}
         sink4_count = 0
         gen_visible_count = 0
         selected_non_sink_prompt_count = 0
         sink4_mass = 0.0
         gen_mass = 0.0
         selected_non_sink_prompt_mass = 0.0
+        answer_count = 0
+        answer_mass = 0.0
         for token_id, token_weight in zip(token_ids, token_weights):
+            if int(token_id) in answer_set:
+                answer_count += 1
+                answer_mass += float(token_weight)
             if token_id < 4:
                 sink4_count += 1
                 sink4_mass += float(token_weight)
@@ -115,6 +125,19 @@ class VisibleTokenAuditRecorder:
                     "selected_non_sink_prompt_mass": float(selected_non_sink_prompt_mass),
                     "prompt_visible_mass": float(prompt_visible_mass),
                     "total_visible_mass": float(total_visible_mass),
+                    "answer_positions": answer_positions,
+                    "answer_count": int(answer_count),
+                    "answer_mass": float(answer_mass),
+                    "answer_recall": (
+                        float(answer_count) / float(len(answer_set)) if answer_set else None
+                    ),
+                    "answer_mass_recall": (
+                        float(answer_count) / float(len(answer_set)) if answer_set else None
+                    ),
+                    "head_hit": bool(answer_count > 0) if answer_set else None,
+                    "ans_mass_share": (
+                        float(answer_mass) / float(total_visible_mass) if total_visible_mass > 0 else 0.0
+                    ),
                 }
             )
         self.target_records.append(record)

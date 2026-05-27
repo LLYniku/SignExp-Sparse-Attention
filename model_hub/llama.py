@@ -9,6 +9,8 @@ from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_cache_gpu
 from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      signexpglobal_no_static_decode_attn, signexpglobal_no_static_optimized_decode_attn, \
                      signexpglobal_sink4_comp_optimized_decode_attn, signexpglobal_steady_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn, \
                      signexpglobal_sink4_comp_perhead_optimized_decode_attn, \
                      signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn, \
                      signexpglobal_sink4_comp_extra_to_retrieval_optimized_decode_attn, \
@@ -32,6 +34,8 @@ SIGNEXPGLOBAL_ATTN_TYPES = (
     'SignExpGlobalSink4CompOptimized',
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
+    'SignExpGlobalSink4CompLayerMaxSharedOptimized',
+    'SignExpC21SweepSink4CompOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized',
@@ -42,6 +46,8 @@ SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES = (
     'SignExpGlobalSink4CompOptimized',
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
+    'SignExpGlobalSink4CompLayerMaxSharedOptimized',
+    'SignExpC21SweepSink4CompOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized',
@@ -235,7 +241,8 @@ class LlamaModel(LLM):
             )
             if self.attention_type in SIGNEXPGLOBAL_ATTN_TYPES:
                 self.signexpglobal_config = llama_config.get(self.attention_type, {})
-                if self.attention_type in SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES:
+                signexp_score_mode = str(self.signexpglobal_config.get("signexp_score_mode", "signexp"))
+                if self.attention_type in SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES and signexp_score_mode == "signexp":
                     self.kv_cache.enable_signexp_key_cache(
                         int(self.signexpglobal_config.get("signexp_keep_bits", 2))
                     )
@@ -395,6 +402,16 @@ class LlamaModel(LLM):
             )
         elif self.attention_type == 'SignExpHybridSharedAlpha0p50Sink4CompOptimized':
             attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSink4CompLayerMaxSharedOptimized':
+            attn_out = signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpC21SweepSink4CompOptimized':
+            attn_out = signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signexpglobal_config
             )

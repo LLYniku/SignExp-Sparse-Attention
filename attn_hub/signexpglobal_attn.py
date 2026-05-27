@@ -25,6 +25,26 @@ def _truncate_fp16_keep_topn(x: torch.Tensor, keep_bits: int) -> torch.Tensor:
     return masked.to(torch.int16).view(torch.float16).to(x.dtype)
 
 
+def _project_key_for_selector_score(x: torch.Tensor, keep_bits: int, mode: str) -> torch.Tensor:
+    mode = str(mode or "signexp").lower()
+    if mode == "signexp":
+        return _truncate_fp16_keep_topn(x, keep_bits)
+    x16 = x.to(torch.float16)
+    bits = x16.view(torch.int16).to(torch.int32) & 0xFFFF
+    sign = torch.where((bits & 0x8000) != 0, -1.0, 1.0).to(dtype=x.dtype, device=x.device)
+    if mode == "sign_only":
+        return sign
+    exponent = ((bits >> 10) & 0x1F).to(dtype=x.dtype) / 31.0
+    mantissa = (bits & 0x03FF).to(dtype=x.dtype) / 1023.0
+    if mode == "exponent_only":
+        return sign * exponent
+    if mode == "mantissa_only_unsigned":
+        return mantissa
+    if mode == "sign_mantissa":
+        return sign * mantissa
+    raise ValueError(f"Unsupported C21 selector score mode: {mode}")
+
+
 def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     if n_rep == 1:
         return hidden_states
@@ -637,6 +657,92 @@ def _build_halo_topk_indices(
     return torch.stack(selected, dim=0).to(torch.long)
 
 
+def _prior_tensor(
+    prior_values,
+    bsz: int,
+    kv_seq_len: int,
+    device,
+) -> torch.Tensor:
+    prior = torch.zeros((int(bsz), int(kv_seq_len)), dtype=torch.float32, device=device)
+    if prior_values is None:
+        return prior
+    if torch.is_tensor(prior_values):
+        values = prior_values.detach().to(device=device, dtype=torch.float32)
+        if values.dim() == 1:
+            n = min(int(values.numel()), int(kv_seq_len))
+            prior[:, :n] = values[:n].unsqueeze(0)
+        elif values.dim() >= 2:
+            rows = min(int(values.shape[0]), int(bsz))
+            n = min(int(values.shape[-1]), int(kv_seq_len))
+            prior[:rows, :n] = values[:rows, :n]
+        return prior
+    try:
+        if len(prior_values) > 0 and isinstance(prior_values[0], (list, tuple)):
+            for row_idx, row in enumerate(prior_values[: int(bsz)]):
+                n = min(len(row), int(kv_seq_len))
+                if n > 0:
+                    prior[row_idx, :n] = torch.tensor(row[:n], dtype=torch.float32, device=device)
+        else:
+            n = min(len(prior_values), int(kv_seq_len))
+            if n > 0:
+                row = torch.tensor(prior_values[:n], dtype=torch.float32, device=device)
+                prior[:, :n] = row.unsqueeze(0)
+    except Exception:
+        pass
+    return prior
+
+
+def _build_anchor_halo_from_scores(
+    token_scores: torch.Tensor,
+    token_budget: int,
+    forced_indices: list[int],
+    anchor_frac: float,
+    halo_width: int,
+    *,
+    sort_indices: bool = True,
+) -> torch.Tensor:
+    bsz, kv_seq_len = token_scores.shape
+    k = min(int(token_budget), int(kv_seq_len))
+    forced_clean = list(dict.fromkeys(int(i) for i in forced_indices if 0 <= int(i) < kv_seq_len))
+    retrieval_k = max(0, k - len(forced_clean))
+    if retrieval_k <= 0 or int(halo_width) <= 0:
+        return _build_score_topk_indices(token_scores, k, forced_clean, sort_indices=sort_indices)
+
+    anchor_k = max(1, int(round(float(anchor_frac) * float(retrieval_k))))
+    anchor_k = min(anchor_k, retrieval_k, max(1, kv_seq_len - len(forced_clean)))
+    anchor_scores = token_scores.clone()
+    if forced_clean:
+        forced_tensor = torch.tensor(forced_clean, dtype=torch.long, device=token_scores.device)
+        anchor_scores[:, forced_tensor] = torch.finfo(anchor_scores.dtype).min
+    anchor_idx = torch.topk(anchor_scores, k=anchor_k, dim=-1).indices
+    offsets = torch.arange(-int(halo_width), int(halo_width) + 1, dtype=torch.long, device=token_scores.device)
+    dist_penalty = offsets.abs().to(torch.float32) / float(max(1, int(halo_width) + 1))
+    selected = []
+    for bdx in range(bsz):
+        cand = anchor_idx[bdx][:, None] + offsets[None, :]
+        valid = (cand >= 0) & (cand < kv_seq_len)
+        cand_flat = cand[valid].to(torch.long)
+        anchor_base = anchor_scores[bdx].index_select(0, anchor_idx[bdx])[:, None].expand_as(cand)
+        score_flat = (anchor_base - dist_penalty[None, :].expand_as(cand))[valid].to(torch.float32)
+        candidate_scores = torch.full(
+            (kv_seq_len,),
+            torch.finfo(torch.float32).min,
+            dtype=torch.float32,
+            device=token_scores.device,
+        )
+        candidate_scores.scatter_reduce_(0, cand_flat, score_flat, reduce="amax", include_self=True)
+        fill_scores = token_scores[bdx].to(torch.float32)
+        candidate_scores = torch.maximum(candidate_scores, fill_scores - 1000.0)
+        row = _build_score_topk_indices(
+            candidate_scores[None, :],
+            k,
+            forced_clean,
+            sort_indices=sort_indices,
+        )[0]
+        selected.append(row)
+    return torch.stack(selected, dim=0).to(torch.long)
+
+
 def _build_ansmass_sweep_topk_indices(
     scores: torch.Tensor,
     token_budget: int,
@@ -645,9 +751,30 @@ def _build_ansmass_sweep_topk_indices(
     *,
     alpha: float = 0.75,
     beta: float = 0.5,
+    gamma: float = 0.0,
+    anchor_frac: float = 0.5,
     halo_width: int = 0,
+    noise_prior=None,
+    generic_prior=None,
     sort_indices: bool = True,
 ) -> torch.Tensor:
+    bsz, _num_heads, _, kv_seq_len = scores.shape
+    base, support = _head_support_scores(
+        scores,
+        forced_indices,
+        support_topk=max(1, min(int(token_budget) * 2, int(kv_seq_len))),
+        aggregate="mean",
+    )
+    noise = _prior_tensor(noise_prior, bsz, kv_seq_len, scores.device)
+    generic = _prior_tensor(generic_prior, bsz, kv_seq_len, scores.device)
+    support_score = _zscore_lastdim(base) + float(beta) * torch.log1p(support)
+    noise_score = _zscore_lastdim(base) - float(gamma) * _zscore_lastdim(noise)
+    generic_score = _zscore_lastdim(base) - float(gamma) * _zscore_lastdim(generic)
+    support_noise_score = (
+        _zscore_lastdim(base)
+        + float(beta) * torch.log1p(support)
+        - float(gamma) * _zscore_lastdim(noise + generic)
+    )
     if rule == "rank_major_union":
         return _build_shared_topk_indices(scores, token_budget, forced_indices, sort_indices=sort_indices)
     if rule == "layermax":
@@ -656,6 +783,26 @@ def _build_ansmass_sweep_topk_indices(
         return _build_hybrid_topk_indices(scores, token_budget, forced_indices, alpha, sort_indices=sort_indices)
     if rule in {"support", "idf_support"}:
         return _build_support_topk_indices(scores, token_budget, forced_indices, beta, sort_indices=sort_indices)
+    if rule == "noise":
+        return _build_score_topk_indices(noise_score, token_budget, forced_indices, sort_indices=sort_indices)
+    if rule == "generic":
+        return _build_score_topk_indices(generic_score, token_budget, forced_indices, sort_indices=sort_indices)
+    if rule == "anchor_halo":
+        return _build_anchor_halo_from_scores(
+            _zscore_lastdim(base), token_budget, forced_indices, anchor_frac, halo_width, sort_indices=sort_indices
+        )
+    if rule == "support_halo":
+        return _build_anchor_halo_from_scores(
+            support_score, token_budget, forced_indices, anchor_frac, halo_width, sort_indices=sort_indices
+        )
+    if rule == "noise_halo":
+        return _build_anchor_halo_from_scores(
+            noise_score, token_budget, forced_indices, anchor_frac, halo_width, sort_indices=sort_indices
+        )
+    if rule == "support_noise_halo":
+        return _build_anchor_halo_from_scores(
+            support_noise_score, token_budget, forced_indices, anchor_frac, halo_width, sort_indices=sort_indices
+        )
     if rule == "idf_shared":
         return _build_shared_topk_indices(scores, token_budget, forced_indices, sort_indices=sort_indices)
     if rule == "idf_support_halo":
@@ -667,7 +814,7 @@ def _build_ansmass_sweep_topk_indices(
             halo_width,
             sort_indices=sort_indices,
         )
-    raise ValueError(f"Unsupported C10 SignExp selector rule: {rule}")
+    raise ValueError(f"Unsupported C21 SignExp selector rule: {rule}")
 
 
 def _build_idf_weighted_signexp_scores(
@@ -951,8 +1098,10 @@ def signexpglobal_no_static_decode_attn(
 
     head_dim = query_states.shape[-1]
     attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(head_dim)
-    key_states_trunc = _truncate_fp16_keep_topn(
-        key_states, int(signexpglobal_config.get("signexp_keep_bits", 2))
+    key_states_trunc = _project_key_for_selector_score(
+        key_states,
+        int(signexpglobal_config.get("signexp_keep_bits", 2)),
+        str(signexpglobal_config.get("signexp_score_mode", "signexp")),
     )
     signexp_scores = torch.matmul(
         query_states, key_states_trunc.transpose(2, 3)
@@ -1068,8 +1217,10 @@ def _signexpglobal_optimized_decode_attn(
     if signexp_key_cache is not None:
         signexp_key_states = signexp_key_cache[layer_idx][:, :max_valid_len, :, :].transpose(1, 2).contiguous()
     else:
-        signexp_key_states = _truncate_fp16_keep_topn(
-            key_states, int(signexpglobal_config.get("signexp_keep_bits", 2))
+        signexp_key_states = _project_key_for_selector_score(
+            key_states,
+            int(signexpglobal_config.get("signexp_keep_bits", 2)),
+            str(signexpglobal_config.get("signexp_score_mode", "signexp")),
         )
 
     num_heads = query_states.shape[1]
@@ -1135,8 +1286,18 @@ def _signexpglobal_optimized_decode_attn(
         selector_rule = str(signexpglobal_config.get("shared_selection_rule", "rank_major_union"))
         selector_alpha = float(signexpglobal_config.get("selector_alpha", 0.75))
         selector_beta = float(signexpglobal_config.get("selector_beta", 0.5))
+        selector_gamma = float(signexpglobal_config.get("selector_gamma", 0.0))
+        selector_anchor_frac = float(signexpglobal_config.get("selector_anchor_frac", 0.5))
         selector_halo_width = int(signexpglobal_config.get("selector_halo_width", 0))
         selector_use_idf = bool(signexpglobal_config.get("selector_use_idf", False))
+        noise_prior_by_sample = signexpglobal_config.get("selector_noise_prior_by_sample")
+        generic_prior_by_sample = signexpglobal_config.get("selector_generic_prior_by_sample")
+        noise_prior = None
+        generic_prior = None
+        if isinstance(noise_prior_by_sample, list) and bdx < len(noise_prior_by_sample):
+            noise_prior = noise_prior_by_sample[bdx]
+        if isinstance(generic_prior_by_sample, list) and bdx < len(generic_prior_by_sample):
+            generic_prior = generic_prior_by_sample[bdx]
 
         if selector_use_idf:
             cur_scores = _build_idf_weighted_signexp_scores(
@@ -1158,7 +1319,11 @@ def _signexpglobal_optimized_decode_attn(
                 selector_rule,
                 alpha=selector_alpha,
                 beta=selector_beta,
+                gamma=selector_gamma,
+                anchor_frac=selector_anchor_frac,
                 halo_width=selector_halo_width,
+                noise_prior=noise_prior,
+                generic_prior=generic_prior,
                 sort_indices=True,
             )[0]
 
@@ -1184,11 +1349,24 @@ def _signexpglobal_optimized_decode_attn(
                 "weights are exact full softmax over the current kv sequence for the "
                 "per-layer max-over-head SignExpGlobal shared token set"
             )
-        elif selector_rule in {"hybrid", "support", "idf_shared", "idf_support", "idf_support_halo"}:
+        elif selector_rule in {
+            "hybrid",
+            "support",
+            "noise",
+            "generic",
+            "anchor_halo",
+            "support_halo",
+            "noise_halo",
+            "support_noise_halo",
+            "idf_shared",
+            "idf_support",
+            "idf_support_halo",
+        }:
             score_note = (
                 "weights are exact full softmax over the current kv sequence for the "
                 f"C10 SignExp selector rule={selector_rule} alpha={selector_alpha} "
-                f"beta={selector_beta} halo={selector_halo_width} idf={selector_use_idf}"
+                f"beta={selector_beta} gamma={selector_gamma} anchor={selector_anchor_frac} "
+                f"halo={selector_halo_width} idf={selector_use_idf}"
             )
         else:
             score_note = "weights are exact full softmax over the current kv sequence for the shared SignExpGlobal token set"
@@ -1406,8 +1584,10 @@ def signexpglobal_sink4_comp_perhead_optimized_decode_attn(
     if signexp_key_cache is not None:
         signexp_key_states = signexp_key_cache[layer_idx][:, :max_valid_len, :, :].transpose(1, 2).contiguous()
     else:
-        signexp_key_states = _truncate_fp16_keep_topn(
-            key_states, int(signexpglobal_config.get("signexp_keep_bits", 2))
+        signexp_key_states = _project_key_for_selector_score(
+            key_states,
+            int(signexpglobal_config.get("signexp_keep_bits", 2)),
+            str(signexpglobal_config.get("signexp_score_mode", "signexp")),
         )
 
     num_heads = query_states.shape[1]

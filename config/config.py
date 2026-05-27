@@ -22,6 +22,8 @@ def add_config_args(parser):
                             "SignExpGlobalSink4CompOptimized",
                             "SignExpGlobalSink4CompPerHeadOptimized",
                             "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
+                            "SignExpGlobalSink4CompLayerMaxSharedOptimized",
+                            "SignExpC21SweepSink4CompOptimized",
                             "SignExpGlobalSteady64ExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
@@ -56,6 +58,23 @@ def add_config_args(parser):
                         help="Generated tokens forced visible for native QuestNativeLikeLastPage.")
     parser.add_argument("--retro_default_budget_match", action="store_true",
                         help="Use RetroInfer default/offload full-fallback and dynamic visible-token budget for native sparse methods.")
+    parser.add_argument("--c21_selector_rule", type=str, default="rank_major_union",
+                        help="C21 selector rule for SignExpC21SweepSink4CompOptimized.")
+    parser.add_argument("--c21_selector_alpha", type=float, default=0.50,
+                        help="C21 hybrid alpha or anchor split parameter.")
+    parser.add_argument("--c21_selector_beta", type=float, default=0.50,
+                        help="C21 head-support weight.")
+    parser.add_argument("--c21_selector_gamma", type=float, default=0.00,
+                        help="C21 noise/generic prior penalty weight.")
+    parser.add_argument("--c21_selector_anchor_frac", type=float, default=0.50,
+                        help="C21 fraction of dynamic budget used as halo anchors.")
+    parser.add_argument("--c21_selector_halo_width", type=int, default=0,
+                        help="C21 halo width around selected anchors.")
+    parser.add_argument("--c21_selector_use_idf", action="store_true",
+                        help="Use IDF-weighted SignExp key scores for C21 selector.")
+    parser.add_argument("--c21_signexp_score_mode", type=str, default="signexp",
+                        choices=["signexp", "sign_only", "exponent_only", "mantissa_only_unsigned", "sign_mantissa"],
+                        help="C21 key projection used before selector scoring.")
     return parser
 
 
@@ -84,6 +103,14 @@ def generate_config(
     signexp_keep_bits=2, signexp_gen_keep=1024,
     quest_chunk_size=16, quest_gen_keep=1024,
     retro_default_budget_match=False,
+    c21_selector_rule="rank_major_union",
+    c21_selector_alpha=0.50,
+    c21_selector_beta=0.50,
+    c21_selector_gamma=0.00,
+    c21_selector_anchor_frac=0.50,
+    c21_selector_halo_width=0,
+    c21_selector_use_idf=False,
+    c21_signexp_score_mode="signexp",
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -121,6 +148,8 @@ def generate_config(
         "SignExpGlobalSink4CompOptimized",
         "SignExpGlobalSink4CompPerHeadOptimized",
         "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
+        "SignExpGlobalSink4CompLayerMaxSharedOptimized",
+        "SignExpC21SweepSink4CompOptimized",
         "SignExpGlobalSteady64ExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
@@ -132,6 +161,8 @@ def generate_config(
             "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
             "SignExpHybridSharedAlpha0p50Sink4CompOptimized": "retro_sink4_comp_gen",
+            "SignExpGlobalSink4CompLayerMaxSharedOptimized": "retro_sink4_comp_gen",
+            "SignExpC21SweepSink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
             "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
             "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized": "retro_sink4_comp_perhead_extra_retrieval",
@@ -157,6 +188,26 @@ def generate_config(
         }
         if attn_type in C19_SIGNEXP_EXTRA_CONFIGS:
             _config[attn_type].update(C19_SIGNEXP_EXTRA_CONFIGS[attn_type])
+        if attn_type == "SignExpGlobalSink4CompLayerMaxSharedOptimized":
+            _config[attn_type].update(
+                {
+                    "shared_selection_rule": "layermax",
+                    "selector_alpha": 0.50,
+                }
+            )
+        if attn_type == "SignExpC21SweepSink4CompOptimized":
+            _config[attn_type].update(
+                {
+                    "shared_selection_rule": str(c21_selector_rule),
+                    "selector_alpha": float(c21_selector_alpha),
+                    "selector_beta": float(c21_selector_beta),
+                    "selector_gamma": float(c21_selector_gamma),
+                    "selector_anchor_frac": float(c21_selector_anchor_frac),
+                    "selector_halo_width": int(c21_selector_halo_width),
+                    "selector_use_idf": bool(c21_selector_use_idf),
+                    "signexp_score_mode": str(c21_signexp_score_mode),
+                }
+            )
     elif attn_type == "QuestNativeLikeLastPage":
         _config[attn_type] = {
             "retrieval_budget": retrieval_budget,
