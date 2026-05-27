@@ -165,6 +165,10 @@ class LLM:
     def inference(self, inputs_ids, do_sample=False, temperature=0.6, top_p=0.95, top_k=20, ignore_eos=True):
         outputs_ids = []    # multi iteration, multi request
         output_ids = []     # single iteration, multi request
+        self.last_generation_stop_reason = "max_new_tokens"
+        self.last_generation_eos_observed = False
+        self.last_generated_new_tokens = 0
+        self.last_generation_ignore_eos = bool(ignore_eos)
         
         # Prefilling
         print("Start prefilling ...")
@@ -200,6 +204,8 @@ class LLM:
             if not ignore_eos:
                 end_of_text |= (output_ids == eos_token)
                 if end_of_text.all():
+                    self.last_generation_stop_reason = "eos"
+                    self.last_generation_eos_observed = True
                     print(colored("All sequences have reached EOS token, stop decoding.", 'yellow'))
                     break
             outputs_ids.append(output_ids)
@@ -213,7 +219,20 @@ class LLM:
 
         print(colored(f"End2End Latency: {round((prefill_end - prefill_start + decode_end - decode_start), 4)} s\n", 'green'))
         
-        outputs_ids = torch.cat(outputs_ids, dim=-1).tolist()
+        self.last_generated_new_tokens = len(outputs_ids)
+        outputs_ids_tensor = torch.cat(outputs_ids, dim=-1)
+        if not ignore_eos:
+            self.last_generation_eos_observed = bool(
+                self.last_generation_eos_observed
+                or (outputs_ids_tensor == self.tokenizer.eos_token_id).any().item()
+            )
+            if (
+                self.last_generation_stop_reason != "eos"
+                and self.last_generation_eos_observed
+                and self.last_generated_new_tokens < self.max_new_length
+            ):
+                self.last_generation_stop_reason = "eos"
+        outputs_ids = outputs_ids_tensor.tolist()
         
         return outputs_ids
 

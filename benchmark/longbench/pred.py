@@ -564,6 +564,11 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                         else None
                     ),
                     "answer_alignment": answer_alignment,
+                    "stop_on_eos": bool(args.stop_on_eos),
+                    "ignore_eos": not bool(args.stop_on_eos),
+                    "generated_new_tokens": getattr(llm, "last_generated_new_tokens", None),
+                    "generation_stop_reason": getattr(llm, "last_generation_stop_reason", None),
+                    "eos_observed": getattr(llm, "last_generation_eos_observed", None),
                     "full_selector_audit_summary_files": (
                         {
                             name: summary.get("audit_file")
