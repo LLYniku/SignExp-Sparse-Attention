@@ -300,6 +300,8 @@ def parse_args(args=None):
                         help="Method name used in Full trajectory selector-probe output paths.")
     parser.add_argument("--max_new_tokens_override", type=int, default=-1,
                         help="Analysis-only override for max_new_tokens. Default keeps dataset2maxlen unchanged.")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed for repeatability checks.")
 
     parser = add_model_args(parser)
     parser = add_config_args(parser)
@@ -718,8 +720,8 @@ def load_visible_audit_steps(path: str) -> dict[tuple[str, int], list[int]]:
 
 
 if __name__ == '__main__':
-    seed_everything(42)
     args = parse_args()
+    seed_everything(int(args.seed))
 
     num_examples = args.num_examples
     attn_type = args.attn_type

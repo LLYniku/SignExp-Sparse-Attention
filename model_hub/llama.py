@@ -31,6 +31,7 @@ SIGNEXPGLOBAL_ATTN_TYPES = (
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
     'SignExpGlobalSink4CompPerHeadOptimized',
+    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized',
@@ -40,6 +41,7 @@ SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES = (
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
     'SignExpGlobalSink4CompPerHeadOptimized',
+    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
     'SignExpGlobalSteady64ExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompExtraToRetrievalOptimized',
     'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized',
@@ -387,6 +389,11 @@ class LlamaModel(LLM):
                 self.kv_cache, self.signexpglobal_config
             )
         elif self.attention_type == 'SignExpGlobalSink4CompOptimized':
+            attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpHybridSharedAlpha0p50Sink4CompOptimized':
             attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signexpglobal_config

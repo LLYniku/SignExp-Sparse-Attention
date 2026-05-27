@@ -2,6 +2,14 @@ import os, json, math
 from pathlib import Path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
+C19_SIGNEXP_EXTRA_CONFIGS = {
+    "SignExpHybridSharedAlpha0p50Sink4CompOptimized": {
+        "preserve_mode": "retro_sink4_comp_gen",
+        "shared_selection_rule": "hybrid",
+        "selector_alpha": 0.50,
+    },
+}
+
 
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
@@ -13,6 +21,7 @@ def add_config_args(parser):
                             "SignExpGlobalSteadyOptimized",
                             "SignExpGlobalSink4CompOptimized",
                             "SignExpGlobalSink4CompPerHeadOptimized",
+                            "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
                             "SignExpGlobalSteady64ExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompExtraToRetrievalOptimized",
                             "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
@@ -111,6 +120,7 @@ def generate_config(
         "SignExpGlobalSteadyOptimized",
         "SignExpGlobalSink4CompOptimized",
         "SignExpGlobalSink4CompPerHeadOptimized",
+        "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
         "SignExpGlobalSteady64ExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompExtraToRetrievalOptimized",
         "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized",
@@ -121,6 +131,7 @@ def generate_config(
             "SignExpGlobalSteadyOptimized": "retro_steady_gen",
             "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
+            "SignExpHybridSharedAlpha0p50Sink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSteady64ExtraToRetrievalOptimized": "retro_steady64_extra_retrieval",
             "SignExpGlobalSink4CompExtraToRetrievalOptimized": "retro_sink4_comp_extra_retrieval",
             "SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized": "retro_sink4_comp_perhead_extra_retrieval",
@@ -144,6 +155,8 @@ def generate_config(
                 retro_default_budget_match or attn_type in extra_to_retrieval_types
             ),
         }
+        if attn_type in C19_SIGNEXP_EXTRA_CONFIGS:
+            _config[attn_type].update(C19_SIGNEXP_EXTRA_CONFIGS[attn_type])
     elif attn_type == "QuestNativeLikeLastPage":
         _config[attn_type] = {
             "retrieval_budget": retrieval_budget,
