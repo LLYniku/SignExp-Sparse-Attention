@@ -34,6 +34,9 @@ def add_config_args(parser):
                             "AnswerOracleLowMassShared",
                             "AnswerOracleHighMassNonanswerShared",
                             "AnswerOracleRandomMatchedShared",
+                            "AnswerOracleRandomPerHeadStatic",
+                            "AnswerOracleRandomGlobalShared",
+                            "AnswerOracleRandomLayerShared",
                             "AnswerShareSumMinShared",
                             "AnswerShareMeanMaxMinSharedLam1p00",
                         ], help="Attention method")
@@ -75,6 +78,8 @@ def add_config_args(parser):
     parser.add_argument("--c21_signexp_score_mode", type=str, default="signexp",
                         choices=["signexp", "sign_only", "exponent_only", "mantissa_only_unsigned", "sign_mantissa"],
                         help="C21 key projection used before selector scoring.")
+    parser.add_argument("--answer_oracle_random_seed", type=int, default=20260527,
+                        help="Random seed for answer oracle random selectors.")
     return parser
 
 
@@ -111,6 +116,7 @@ def generate_config(
     c21_selector_halo_width=0,
     c21_selector_use_idf=False,
     c21_signexp_score_mode="signexp",
+    answer_oracle_random_seed=20260527,
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -245,6 +251,9 @@ def generate_config(
         "AnswerOracleLowMassShared",
         "AnswerOracleHighMassNonanswerShared",
         "AnswerOracleRandomMatchedShared",
+        "AnswerOracleRandomPerHeadStatic",
+        "AnswerOracleRandomGlobalShared",
+        "AnswerOracleRandomLayerShared",
         "AnswerShareSumMinShared",
         "AnswerShareMeanMaxMinSharedLam1p00",
     ):
@@ -252,6 +261,9 @@ def generate_config(
             "AnswerOracleLowMassShared": "lowmass",
             "AnswerOracleHighMassNonanswerShared": "highmass",
             "AnswerOracleRandomMatchedShared": "random",
+            "AnswerOracleRandomPerHeadStatic": "random_perhead_static",
+            "AnswerOracleRandomGlobalShared": "random_global_shared",
+            "AnswerOracleRandomLayerShared": "random_layer_shared",
             "AnswerShareSumMinShared": "sum_min",
             "AnswerShareMeanMaxMinSharedLam1p00": "meanmax_min",
         }[attn_type]
@@ -263,7 +275,7 @@ def generate_config(
             "budget_reference": "Native SignExpGlobalSink4CompOptimized",
             "oracle_mode": oracle_mode,
             "meanmax_lambda": 1.0,
-            "random_seed": 20260527,
+            "random_seed": int(answer_oracle_random_seed),
             "answer_positions": [],
             "answer_alignment": {},
             "retro_default_budget_match": bool(retro_default_budget_match),

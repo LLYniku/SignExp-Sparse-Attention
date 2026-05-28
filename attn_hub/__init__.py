@@ -23,6 +23,9 @@ from .answer_oracle_attn import (
     answer_oracle_lowmass_shared_decode_attn,
     answer_oracle_highmass_nonanswer_shared_decode_attn,
     answer_oracle_random_matched_shared_decode_attn,
+    answer_oracle_random_perhead_static_decode_attn,
+    answer_oracle_random_global_shared_decode_attn,
+    answer_oracle_random_layer_shared_decode_attn,
     answer_share_sum_min_shared_decode_attn,
     answer_share_mean_max_min_shared_lam1p00_decode_attn,
 )

@@ -173,6 +173,113 @@ def _build_vectorized_low_or_high_oracle_masks(
     return selected, role_by_head, rank_by_head
 
 
+def _build_random_shared_oracle_masks(
+    *,
+    prompt_len: int,
+    cur_len: int,
+    effective_budget: int,
+    forced_indices: list[int],
+    answer_positions: list[int],
+    random_seed: int,
+    layer_idx: int,
+    num_heads: int,
+    share_scope: str,
+    device,
+) -> tuple[torch.Tensor, list[dict[int, str]], list[dict[int, int]], dict[str, int | str]]:
+    if share_scope not in {"perhead", "global", "layer"}:
+        raise ValueError(f"Unsupported random shared scope: {share_scope}")
+    forced = {int(x) for x in forced_indices if 0 <= int(x) < int(cur_len)}
+    answer = {int(x) for x in answer_positions if 0 <= int(x) < int(prompt_len)}
+    fixed_answer = set(forced) | set(answer)
+    if int(effective_budget) < len(fixed_answer):
+        raise RuntimeError(
+            f"answer oracle random shared budget too small: effective_budget={effective_budget}, "
+            f"forced+answer={len(fixed_answer)}"
+        )
+
+    forced_prompt = {idx for idx in forced if idx < int(prompt_len)}
+    fixed_prompt = set(forced_prompt) | set(answer)
+    candidate = [
+        pos
+        for pos in range(int(prompt_len))
+        if pos not in fixed_prompt
+    ]
+    candidate_tensor = torch.tensor(candidate, dtype=torch.long, device=device)
+    selected = torch.zeros((int(num_heads), int(cur_len)), dtype=torch.bool, device=device)
+    if fixed_answer:
+        selected[:, torch.tensor(sorted(fixed_answer), dtype=torch.long, device=device)] = True
+    filler_k = max(0, int(effective_budget) - len(fixed_answer))
+    filler_k = min(filler_k, int(candidate_tensor.numel()))
+
+    chosen_by_head: list[list[int]] = [[] for _ in range(int(num_heads))]
+    if filler_k > 0 and candidate_tensor.numel() > 0:
+        if share_scope == "global":
+            seed_base = int(random_seed)
+            gen = torch.Generator(device=device)
+            gen.manual_seed(seed_base)
+            order = torch.randperm(candidate_tensor.numel(), generator=gen, device=device)
+            chosen = candidate_tensor.index_select(0, order[:filler_k])
+            selected[:, chosen] = True
+            chosen_list = [int(x) for x in chosen.detach().cpu().tolist()]
+            chosen_by_head = [chosen_list for _ in range(int(num_heads))]
+        elif share_scope == "layer":
+            seed_base = int(random_seed) + int(layer_idx) * 100000
+            gen = torch.Generator(device=device)
+            gen.manual_seed(seed_base)
+            order = torch.randperm(candidate_tensor.numel(), generator=gen, device=device)
+            chosen = candidate_tensor.index_select(0, order[:filler_k])
+            selected[:, chosen] = True
+            chosen_list = [int(x) for x in chosen.detach().cpu().tolist()]
+            chosen_by_head = [chosen_list for _ in range(int(num_heads))]
+        else:
+            for head_idx in range(int(num_heads)):
+                seed_base = int(random_seed) + int(layer_idx) * 100000 + int(head_idx) * 1000
+                gen = torch.Generator(device=device)
+                gen.manual_seed(seed_base)
+                order = torch.randperm(candidate_tensor.numel(), generator=gen, device=device)
+                chosen = candidate_tensor.index_select(0, order[:filler_k])
+                selected[head_idx].index_fill_(0, chosen, True)
+                chosen_by_head[head_idx] = [int(x) for x in chosen.detach().cpu().tolist()]
+
+    role_by_head: list[dict[int, str]] = []
+    rank_by_head: list[dict[int, int]] = []
+    for head_idx in range(int(num_heads)):
+        roles: dict[int, str] = {}
+        ranks: dict[int, int] = {}
+        for pos in forced:
+            roles[pos] = "fixed"
+            ranks[pos] = 0
+        for pos in answer:
+            roles[pos] = "answer"
+            ranks[pos] = 0
+        for rank, pos in enumerate(chosen_by_head[head_idx], start=1):
+            roles[int(pos)] = "random_filler"
+            ranks[int(pos)] = rank
+        role_by_head.append(roles)
+        rank_by_head.append(ranks)
+
+    all_random = set()
+    for row in chosen_by_head:
+        all_random.update(int(x) for x in row)
+    candidate_audit = {
+        "share_scope": share_scope,
+        "random_seed": int(random_seed),
+        "prompt_len": int(prompt_len),
+        "fixed_prompt_count": int(len(fixed_prompt)),
+        "answer_token_count": int(len(answer)),
+        "sink_count": int(sum(1 for x in fixed_prompt if x < 4)),
+        "local_recent_static_count": int(sum(1 for x in fixed_prompt if x >= 4 and x not in answer)),
+        "candidate_pool_count": int(len(candidate)),
+        "random_filler_unique_count": int(len(all_random)),
+        "random_intersects_fixed_prompt_count": int(len(all_random & fixed_prompt)),
+        "random_intersects_answer_count": int(len(all_random & answer)),
+        "random_intersects_sink_count": int(sum(1 for x in all_random if x < 4)),
+        "random_intersects_generated_count": int(sum(1 for x in all_random if x >= int(prompt_len))),
+        "candidate_pool_status": "ok",
+    }
+    return selected, role_by_head, rank_by_head, candidate_audit
+
+
 def _build_answer_share_max_shared_masks(
     *,
     probs: torch.Tensor,
@@ -279,6 +386,7 @@ def _record_answer_oracle_visible_audit(
     mode: str,
     score_note: str,
     cost_maps: dict[str, dict[int, float]] | None = None,
+    candidate_audit: dict[str, int | str] | None = None,
 ) -> None:
     recorder = getattr(full_attn_cache, "visible_audit_recorder", None)
     step_idx = max(0, int(generated_count) - 1)
@@ -293,6 +401,9 @@ def _record_answer_oracle_visible_audit(
             "lowmass": "lowmass_filler",
             "highmass": "highmass_filler",
             "random": "random_filler",
+            "random_perhead_static": "random_filler",
+            "random_global_shared": "random_filler",
+            "random_layer_shared": "random_filler",
             "sum_min": "lowest_sum_mass",
             "meanmax_min": "lowest_meanmax_mass",
         }[mode]
@@ -385,6 +496,7 @@ def _record_answer_oracle_visible_audit(
                     "selected_token_cost_max_heads": selected_cost_max,
                     "selected_token_selector_cost": selected_selector_cost,
                     "oracle_mode": str(mode),
+                    **(candidate_audit or {}),
                 },
             )
 
@@ -504,6 +616,7 @@ def _answer_oracle_decode_attn(
         cur_scores = attn_scores[bdx : bdx + 1, :, :, :cur_len]
         full_probs = F.softmax(cur_scores[0, :, 0].to(torch.float32), dim=-1)
         cost_maps = None
+        candidate_audit = None
         if mode in {"sum_min", "meanmax_min"}:
             selected_mask, role_by_head, rank_by_head, cost_maps = _build_answer_share_max_shared_masks(
                 probs=full_probs,
@@ -524,6 +637,24 @@ def _answer_oracle_decode_attn(
                 forced_indices=forced_indices,
                 answer_positions=answer_positions,
                 mode=mode,
+            )
+        elif mode in {"random_global_shared", "random_layer_shared", "random_perhead_static"}:
+            share_scope = {
+                "random_global_shared": "global",
+                "random_layer_shared": "layer",
+                "random_perhead_static": "perhead",
+            }[mode]
+            selected_mask, role_by_head, rank_by_head, candidate_audit = _build_random_shared_oracle_masks(
+                prompt_len=prompt_len,
+                cur_len=cur_len,
+                effective_budget=int(effective_budget),
+                forced_indices=forced_indices,
+                answer_positions=answer_positions,
+                random_seed=random_seed,
+                layer_idx=int(layer_idx),
+                num_heads=int(num_heads),
+                share_scope=share_scope,
+                device=query_states.device,
             )
         else:
             selected_mask = torch.zeros((num_heads, cur_len), dtype=torch.bool, device=query_states.device)
@@ -565,6 +696,7 @@ def _answer_oracle_decode_attn(
                 "and fill remaining prompt budget by full-attention probability."
             ),
             cost_maps=cost_maps,
+            candidate_audit=candidate_audit,
         )
 
         masked_scores = cur_scores.clone()
@@ -612,6 +744,45 @@ def answer_oracle_random_matched_shared_decode_attn(
 ):
     return _answer_oracle_decode_attn(
         query_states, key_states, value_states, layer_idx, full_attn_cache, oracle_config, "random"
+    )
+
+
+def answer_oracle_random_perhead_static_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    oracle_config,
+):
+    return _answer_oracle_decode_attn(
+        query_states, key_states, value_states, layer_idx, full_attn_cache, oracle_config, "random_perhead_static"
+    )
+
+
+def answer_oracle_random_global_shared_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    oracle_config,
+):
+    return _answer_oracle_decode_attn(
+        query_states, key_states, value_states, layer_idx, full_attn_cache, oracle_config, "random_global_shared"
+    )
+
+
+def answer_oracle_random_layer_shared_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    oracle_config,
+):
+    return _answer_oracle_decode_attn(
+        query_states, key_states, value_states, layer_idx, full_attn_cache, oracle_config, "random_layer_shared"
     )
 
 

@@ -30,6 +30,7 @@ class VisibleTokenAuditRecorder:
 
     def __post_init__(self) -> None:
         self.target_step_set = {int(x) for x in self.target_steps}
+        self.union_token_set: set[int] = set()
 
     def wants_step(self, step_idx: int) -> bool:
         return int(step_idx) in self.target_step_set
@@ -61,6 +62,7 @@ class VisibleTokenAuditRecorder:
                     extra_metrics.pop(key, None)
         precomputed_split = bool(extra_metrics.pop("_precomputed_visible_split", False))
         token_ids = _safe_int_list(selected_token_ids)
+        self.union_token_set.update(token_ids)
         token_types = [str(x) for x in selected_token_types]
         token_weights = [float(x) for x in selected_token_weights_mean]
         prompt_len = int(self.prompt_tokens)
@@ -156,6 +158,7 @@ class VisibleTokenAuditRecorder:
             "max_new_tokens": int(self.max_new_tokens),
             "target_steps": _safe_int_list(self.target_steps),
             "num_target_records": len(self.target_records),
+            "union_visible": len(self.union_token_set),
             "target_records": self.target_records,
             "store_token_details": bool(self.store_token_details),
             "extra": self.extra,
@@ -177,6 +180,7 @@ class VisibleTokenAuditRecorder:
             "max_new_tokens": int(self.max_new_tokens),
             "target_steps": _safe_int_list(self.target_steps),
             "num_target_records": len(self.target_records),
+            "union_visible": len(self.union_token_set),
             "store_token_details": bool(self.store_token_details),
             "audit_file": sample_path,
             "extra": self.extra,

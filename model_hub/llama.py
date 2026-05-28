@@ -21,6 +21,9 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      answer_oracle_lowmass_shared_decode_attn, \
                      answer_oracle_highmass_nonanswer_shared_decode_attn, \
                      answer_oracle_random_matched_shared_decode_attn, \
+                     answer_oracle_random_perhead_static_decode_attn, \
+                     answer_oracle_random_global_shared_decode_attn, \
+                     answer_oracle_random_layer_shared_decode_attn, \
                      answer_share_sum_min_shared_decode_attn, \
                      answer_share_mean_max_min_shared_lam1p00_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
@@ -62,6 +65,9 @@ ANSWER_ORACLE_ATTN_TYPES = (
     'AnswerOracleLowMassShared',
     'AnswerOracleHighMassNonanswerShared',
     'AnswerOracleRandomMatchedShared',
+    'AnswerOracleRandomPerHeadStatic',
+    'AnswerOracleRandomGlobalShared',
+    'AnswerOracleRandomLayerShared',
     'AnswerShareSumMinShared',
     'AnswerShareMeanMaxMinSharedLam1p00',
 )
@@ -467,6 +473,21 @@ class LlamaModel(LLM):
             )
         elif self.attention_type == 'AnswerOracleRandomMatchedShared':
             attn_out = answer_oracle_random_matched_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomPerHeadStatic':
+            attn_out = answer_oracle_random_perhead_static_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomGlobalShared':
+            attn_out = answer_oracle_random_global_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomLayerShared':
+            attn_out = answer_oracle_random_layer_shared_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.answer_oracle_config
             )

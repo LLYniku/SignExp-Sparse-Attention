@@ -69,6 +69,9 @@ ANSWER_ORACLE_ATTN_TYPES = {
     "AnswerOracleLowMassShared",
     "AnswerOracleHighMassNonanswerShared",
     "AnswerOracleRandomMatchedShared",
+    "AnswerOracleRandomPerHeadStatic",
+    "AnswerOracleRandomGlobalShared",
+    "AnswerOracleRandomLayerShared",
     "AnswerShareSumMinShared",
     "AnswerShareMeanMaxMinSharedLam1p00",
 }
@@ -373,6 +376,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             c21_selector_halo_width=args.c21_selector_halo_width,
             c21_selector_use_idf=args.c21_selector_use_idf,
             c21_signexp_score_mode=args.c21_signexp_score_mode,
+            answer_oracle_random_seed=args.answer_oracle_random_seed,
         )
         if args.visible_audit or attn_type in ANSWER_ORACLE_ATTN_TYPES:
             answer_alignment = locate_answer_token_positions(
