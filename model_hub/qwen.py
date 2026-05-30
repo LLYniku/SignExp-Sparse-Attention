@@ -29,6 +29,9 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      answer_share_mean_max_min_shared_lam1p00_decode_attn, \
                      selfindex_longbench_true_fixed_fullkv_decode_attn, \
                      selfindex_signexp_fixed_fullkv_decode_attn, \
+                     signonly_fullkv_decode_attn, \
+                     signonly_selfindex_paper_mean_centered_fullkv_decode_attn, \
+                     signonly_selfindex_source_median_centered_fullkv_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import qwen_25_7b_8_thresholds, qwen_25_72b_8_thresholds
 from .minfer_patterns import qwen_25_7b_best_patterns, qwen_25_72b_best_patterns
@@ -78,6 +81,11 @@ SELFINDEX_ATTN_TYPES = (
     'SelfIndexLongBenchTrueFixedFullKV',
     'SelfIndexSignExpFixedFullKV',
 )
+SIGNONLY_ATTN_TYPES = (
+    'SignOnlyFullKV',
+    'SignOnlySelfIndexPaperMeanCenteredFullKV',
+    'SignOnlySelfIndexSourceMedianCenteredFullKV',
+)
 FLASH_CACHE_ATTN_TYPES = (
     ('Full_Flash_Attn',)
     + SIGNEXPGLOBAL_ATTN_TYPES
@@ -85,6 +93,7 @@ FLASH_CACHE_ATTN_TYPES = (
     + EXACT_TOPK_ATTN_TYPES
     + ANSWER_ORACLE_ATTN_TYPES
     + SELFINDEX_ATTN_TYPES
+    + SIGNONLY_ATTN_TYPES
 )
 
 
@@ -342,6 +351,14 @@ class QwenModel(LLM):
                     for device_idx in self.kv_cache.device_list
                 }
                 self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in SIGNONLY_ATTN_TYPES:
+                self.signonly_config = qwen_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
         elif self.attention_type == 'RetroInfer':
             retroinfer_config = qwen_config.get(self.attention_type)
 
@@ -570,6 +587,21 @@ class QwenModel(LLM):
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.selfindex_config
             )
+        elif self.attention_type == 'SignOnlyFullKV':
+            attn_out = signonly_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signonly_config
+            )
+        elif self.attention_type == 'SignOnlySelfIndexPaperMeanCenteredFullKV':
+            attn_out = signonly_selfindex_paper_mean_centered_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signonly_config
+            )
+        elif self.attention_type == 'SignOnlySelfIndexSourceMedianCenteredFullKV':
+            attn_out = signonly_selfindex_source_median_centered_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signonly_config
+            )
         elif self.attention_type == 'RetroInfer':
             attn_out = retroinfer_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
         else:
@@ -602,6 +634,7 @@ class QwenModel(LLM):
                     or self.attention_type in QUEST_ATTN_TYPES
                     or self.attention_type in EXACT_TOPK_ATTN_TYPES
                     or self.attention_type in SELFINDEX_ATTN_TYPES
+                    or self.attention_type in SIGNONLY_ATTN_TYPES
                 ):
                     self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[next_device]
         elif self.attention_type == 'RetroInfer':

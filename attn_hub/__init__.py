@@ -33,6 +33,11 @@ from .selfindex_attn import (
     selfindex_longbench_true_fixed_fullkv_decode_attn,
     selfindex_signexp_fixed_fullkv_decode_attn,
 )
+from .centered_signonly_attn import (
+    signonly_fullkv_decode_attn,
+    signonly_selfindex_paper_mean_centered_fullkv_decode_attn,
+    signonly_selfindex_source_median_centered_fullkv_decode_attn,
+)
 
 try:
     from .minfer import prefill_minfer

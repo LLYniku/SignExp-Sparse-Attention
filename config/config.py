@@ -33,6 +33,9 @@ def add_config_args(parser):
                             "SharedExactTopKSink4CompOptimized",
                             "SelfIndexLongBenchTrueFixedFullKV",
                             "SelfIndexSignExpFixedFullKV",
+                            "SignOnlyFullKV",
+                            "SignOnlySelfIndexPaperMeanCenteredFullKV",
+                            "SignOnlySelfIndexSourceMedianCenteredFullKV",
                             "AnswerOracleLowMassShared",
                             "AnswerOracleHighMassNonanswerShared",
                             "AnswerOracleRandomMatchedShared",
@@ -289,6 +292,33 @@ def generate_config(
                 "compressed_kv_storage",
                 "custom_compressed_attention_kernel",
             ],
+            "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in (
+        "SignOnlyFullKV",
+        "SignOnlySelfIndexPaperMeanCenteredFullKV",
+        "SignOnlySelfIndexSourceMedianCenteredFullKV",
+    ):
+        centering = {
+            "SignOnlyFullKV": "none",
+            "SignOnlySelfIndexPaperMeanCenteredFullKV": "mean",
+            "SignOnlySelfIndexSourceMedianCenteredFullKV": "median",
+        }[attn_type]
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "gen_keep": signexp_gen_keep,
+            "preserve_mode": "retro_sink4_comp_gen",
+            "static_compensation": "retro_steady_prompt_static_count",
+            "budget_reference": "Native SignExpGlobalSink4CompOptimized",
+            "prompt_budget_rule": "sink4_forced_plus_retro_retrieval_tokens_plus_retro_steady_static_count",
+            "fixed_keep_rule": "signexp_sink4_plus_generated",
+            "selector_score": "sign_query_dot_sign_centered_key",
+            "key_centering": "none" if centering == "none" else "selfindex",
+            "centering_statistic": centering,
+            "centering_scope": "per_layer_per_head_prompt_tokens_channelwise",
+            "query_transformed": "pm1_sign(query)",
+            "key_transformed": "pm1_sign(key)" if centering == "none" else f"pm1_sign(key - {centering}_center)",
+            "attention_uses_full_kv": True,
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
     elif attn_type in (
