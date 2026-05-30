@@ -29,6 +29,10 @@ from .answer_oracle_attn import (
     answer_share_sum_min_shared_decode_attn,
     answer_share_mean_max_min_shared_lam1p00_decode_attn,
 )
+from .selfindex_attn import (
+    selfindex_longbench_true_fixed_fullkv_decode_attn,
+    selfindex_signexp_fixed_fullkv_decode_attn,
+)
 
 try:
     from .minfer import prefill_minfer

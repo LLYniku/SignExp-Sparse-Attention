@@ -31,6 +31,8 @@ def add_config_args(parser):
                             "ExactTopKOptimized",
                             "ExactTopKSink4CompOptimized",
                             "SharedExactTopKSink4CompOptimized",
+                            "SelfIndexLongBenchTrueFixedFullKV",
+                            "SelfIndexSignExpFixedFullKV",
                             "AnswerOracleLowMassShared",
                             "AnswerOracleHighMassNonanswerShared",
                             "AnswerOracleRandomMatchedShared",
@@ -80,6 +82,11 @@ def add_config_args(parser):
                         help="C21 key projection used before selector scoring.")
     parser.add_argument("--answer_oracle_random_seed", type=int, default=20260527,
                         help="Random seed for answer oracle random selectors.")
+    parser.add_argument("--selfindex_normalize", type=str, default="median",
+                        choices=["median", "mean", "none"],
+                        help="Channel centering used before Self-Indexing sign-code VQ.")
+    parser.add_argument("--selfindex_full_precision_tokens", type=int, default=64,
+                        help="Self-Indexing source-style full-precision fixed tokens for the true fixed path.")
     return parser
 
 
@@ -117,6 +124,8 @@ def generate_config(
     c21_selector_use_idf=False,
     c21_signexp_score_mode="signexp",
     answer_oracle_random_seed=20260527,
+    selfindex_normalize="median",
+    selfindex_full_precision_tokens=64,
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -188,6 +197,7 @@ def generate_config(
             "optimized": optimized,
             "precompute_signexp_key_cache": optimized,
             "exact_impl": "compact" if optimized else "masked_full",
+            "signexp_score_mode": str(c21_signexp_score_mode),
             "retro_default_budget_match": bool(
                 retro_default_budget_match or attn_type in extra_to_retrieval_types
             ),
@@ -245,6 +255,40 @@ def generate_config(
                 else "retro_retrieval_tokens_plus_retro_steady_static_count"
             ),
             "shared_selection": attn_type == "SharedExactTopKSink4CompOptimized",
+            "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in (
+        "SelfIndexLongBenchTrueFixedFullKV",
+        "SelfIndexSignExpFixedFullKV",
+    ):
+        selfindex_policy = {
+            "SelfIndexLongBenchTrueFixedFullKV": "true_fixed",
+            "SelfIndexSignExpFixedFullKV": "signexp_fixed",
+        }[attn_type]
+        fixed_rule = {
+            "SelfIndexLongBenchTrueFixedFullKV": "selfindex_source_top64_by_centered_exact_score",
+            "SelfIndexSignExpFixedFullKV": "signexp_sink4_fixed",
+        }[attn_type]
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "gen_keep": signexp_gen_keep,
+            "budget_reference": "Native SignExpGlobalSink4CompOptimized",
+            "budget_preserve_mode": "retro_sink4_comp_gen",
+            "prompt_budget_rule": "total_visible_matched_to_signexp_sink4_comp_reference",
+            "selfindex_policy": selfindex_policy,
+            "fixed_keep_rule": fixed_rule,
+            "selfindex_normalize": str(selfindex_normalize),
+            "selfindex_group_size": 4,
+            "selfindex_codebook_size": 16,
+            "selfindex_full_precision_tokens": int(selfindex_full_precision_tokens),
+            "selection_granularity": "kv_head_after_query_head_mean",
+            "attention_uses_full_kv": True,
+            "excluded_from_formal_path": [
+                "kv_quantization",
+                "kv_dequantization",
+                "compressed_kv_storage",
+                "custom_compressed_attention_kernel",
+            ],
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
     elif attn_type in (
