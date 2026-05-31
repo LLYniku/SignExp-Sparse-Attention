@@ -31,6 +31,7 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      signonly_fullkv_decode_attn, \
                      signonly_selfindex_paper_mean_centered_fullkv_decode_attn, \
                      signonly_selfindex_source_median_centered_fullkv_decode_attn, \
+                     c25_static_mask_fullkv_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import llama_31_8b_8_thresholds, llama_3_8b_8_thresholds
 from .minfer_patterns import llama_31_8b_best_patterns, llama_3_8b_best_patterns
@@ -85,6 +86,9 @@ SIGNONLY_ATTN_TYPES = (
     'SignOnlySelfIndexPaperMeanCenteredFullKV',
     'SignOnlySelfIndexSourceMedianCenteredFullKV',
 )
+C25_STATIC_ATTN_TYPES = (
+    'C25StaticMaskFullKV',
+)
 FLASH_CACHE_ATTN_TYPES = (
     ('Full_Flash_Attn',)
     + SIGNEXPGLOBAL_ATTN_TYPES
@@ -93,6 +97,7 @@ FLASH_CACHE_ATTN_TYPES = (
     + ANSWER_ORACLE_ATTN_TYPES
     + SELFINDEX_ATTN_TYPES
     + SIGNONLY_ATTN_TYPES
+    + C25_STATIC_ATTN_TYPES
 )
 
 
@@ -308,6 +313,14 @@ class LlamaModel(LLM):
                 self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
             elif self.attention_type in SIGNONLY_ATTN_TYPES:
                 self.signonly_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in C25_STATIC_ATTN_TYPES:
+                self.c25_static_config = llama_config.get(self.attention_type, {})
                 prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
                 self.kv_cache.prompt_length_dict = {
                     device_idx: prompt_length.to(device_idx)
@@ -558,6 +571,11 @@ class LlamaModel(LLM):
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signonly_config
             )
+        elif self.attention_type == 'C25StaticMaskFullKV':
+            attn_out = c25_static_mask_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.c25_static_config
+            )
         elif self.attention_type == 'RetroInfer':
             attn_out = retroinfer_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
         else:
@@ -591,6 +609,7 @@ class LlamaModel(LLM):
                     or self.attention_type in EXACT_TOPK_ATTN_TYPES
                     or self.attention_type in SELFINDEX_ATTN_TYPES
                     or self.attention_type in SIGNONLY_ATTN_TYPES
+                    or self.attention_type in C25_STATIC_ATTN_TYPES
                 ):
                     self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[next_device]
         elif self.attention_type == 'RetroInfer':

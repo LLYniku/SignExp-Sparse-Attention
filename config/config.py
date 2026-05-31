@@ -44,6 +44,7 @@ def add_config_args(parser):
                             "AnswerOracleRandomLayerShared",
                             "AnswerShareSumMinShared",
                             "AnswerShareMeanMaxMinSharedLam1p00",
+                            "C25StaticMaskFullKV",
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -90,6 +91,8 @@ def add_config_args(parser):
                         help="Channel centering used before Self-Indexing sign-code VQ.")
     parser.add_argument("--selfindex_full_precision_tokens", type=int, default=64,
                         help="Self-Indexing source-style full-precision fixed tokens for the true fixed path.")
+    parser.add_argument("--c25_selection_file", type=str, default="",
+                        help="C25 static prompt-token selection JSON for C25StaticMaskFullKV.")
     return parser
 
 
@@ -129,6 +132,7 @@ def generate_config(
     answer_oracle_random_seed=20260527,
     selfindex_normalize="median",
     selfindex_full_precision_tokens=64,
+    c25_selection_file="",
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -352,6 +356,16 @@ def generate_config(
             "random_seed": int(answer_oracle_random_seed),
             "answer_positions": [],
             "answer_alignment": {},
+            "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type == "C25StaticMaskFullKV":
+        _config[attn_type] = {
+            "retrieval_budget": retrieval_budget,
+            "gen_keep": signexp_gen_keep,
+            "preserve_mode": "retro_sink4_comp_gen",
+            "budget_reference": "SignExpGlobalSink4CompOptimized",
+            "selection_file": str(c25_selection_file),
+            "attention_uses_full_kv": True,
             "retro_default_budget_match": bool(retro_default_budget_match),
         }
     

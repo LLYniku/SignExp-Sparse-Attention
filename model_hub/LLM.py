@@ -433,6 +433,15 @@ class LLM:
                 retrieval_budget=full_selector_probe_context.get("retrieval_budget", 0.018),
                 extra=full_selector_probe_context.get("extra"),
             )
+        c25_mass_dump_context = getattr(self, "c25_mass_dump_context", None)
+        if self.attention_type == "Full_Flash_Attn" and c25_mass_dump_context is not None:
+            prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+            self.kv_cache.prompt_length_dict = {
+                device_idx: prompt_length.to(device_idx)
+                for device_idx in self.kv_cache.device_list
+            }
+            self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            self.kv_cache.c25_mass_dump_context = dict(c25_mass_dump_context)
 
         outputs = self.inference(
             inputs_ids, 

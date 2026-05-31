@@ -339,6 +339,10 @@ def parse_args(args=None):
                         help="Analysis-only override for max_new_tokens. Default keeps dataset2maxlen unchanged.")
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed for repeatability checks.")
+    parser.add_argument("--c25_mass_dump", action="store_true",
+                        help="Dump Full attention step0 prompt-token probabilities for Phase2-C25.")
+    parser.add_argument("--c25_mass_dump_dir", type=str, default="results/c25_mass_dump",
+                        help="Output directory for Phase2-C25 Full step0 mass dump.")
 
     parser = add_model_args(parser)
     parser = add_config_args(parser)
@@ -379,6 +383,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             answer_oracle_random_seed=args.answer_oracle_random_seed,
             selfindex_normalize=args.selfindex_normalize,
             selfindex_full_precision_tokens=args.selfindex_full_precision_tokens,
+            c25_selection_file=args.c25_selection_file,
         )
         if args.visible_audit or attn_type in ANSWER_ORACLE_ATTN_TYPES:
             answer_alignment = locate_answer_token_positions(
@@ -581,6 +586,17 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                         "the non-sink prompt region selected by the dynamic selector budget."
                     ),
                 },
+            }
+        llm.c25_mass_dump_context = None
+        if args.c25_mass_dump:
+            llm.c25_mass_dump_context = {
+                "output_dir": args.c25_mass_dump_dir,
+                "target_step": 0,
+                "overwrite": True,
+                "dataset": dataset_name,
+                "model_name": model_name,
+                "sample_id": sample_id,
+                "prompt_tokens": int(input_ids.shape[1]),
             }
 
         out = llm.generate(
@@ -798,6 +814,8 @@ if __name__ == '__main__':
     if args.extract_budget_stats or args.topk_overlap_stat or args.selector_probe or args.selector_lut_compare:
         args.use_cuda_graph = False
     if args.full_selector_probe:
+        args.use_cuda_graph = False
+    if args.c25_mass_dump:
         args.use_cuda_graph = False
     if args.visible_audit:
         args.use_cuda_graph = False
