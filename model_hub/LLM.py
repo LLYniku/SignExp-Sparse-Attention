@@ -279,6 +279,9 @@ class LLM:
         self.last_visible_audit_summary = None
         self.last_full_selector_audit_summary = None
         self.last_full_selector_probe_summary = None
+        self.last_magicpig_runtime_summary = None
+        if hasattr(self.kv_cache, "magicpig_runtime_stats"):
+            self.kv_cache.magicpig_runtime_stats = None
         budget_context = getattr(self, "budget_context", None)
         if (
             self.attention_type == "RetroInfer"
@@ -467,5 +470,10 @@ class LLM:
             self.last_full_selector_audit_summary = self.kv_cache.finalize_full_selector_audit_logging()
         if hasattr(self.kv_cache, "finalize_full_selector_probe_logging"):
             self.last_full_selector_probe_summary = self.kv_cache.finalize_full_selector_probe_logging()
+        self.last_magicpig_runtime_summary = getattr(self.kv_cache, "magicpig_runtime_stats", None)
+        if isinstance(self.last_magicpig_runtime_summary, dict):
+            from attn_hub.magicpig_lsh_attn import _update_magicpig_runtime_avgs
+
+            _update_magicpig_runtime_avgs(self.last_magicpig_runtime_summary)
 
         return outputs

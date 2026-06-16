@@ -39,6 +39,7 @@ from .centered_signonly_attn import (
     signonly_selfindex_source_median_centered_fullkv_decode_attn,
 )
 from .c25_static_mask_attn import c25_static_mask_fullkv_decode_attn
+from .magicpig_lsh_attn import magicpig_lsh_decode_attn
 
 try:
     from .minfer import prefill_minfer

@@ -11,6 +11,50 @@ C19_SIGNEXP_EXTRA_CONFIGS = {
 }
 
 
+MAGICPIG_MP5_CONFIGS = {
+    "magicpig_samefixed_budgetmatched_no_corr": {
+        "role": "main_budget_matched",
+        "variant": "samefixed_budgetmatched",
+        "fixed_keep": "same_as_native_signexp_sink4_comp_reference",
+        "local_keep": 0,
+        "hash_local_keep": 0,
+        "gen_keep": 1024,
+        "full_attention_layers": [],
+        "budget_match": True,
+    },
+    "magicpig_paperfixed_budgetmatched_no_corr": {
+        "role": "main_budget_matched",
+        "variant": "paperfixed_budgetmatched",
+        "fixed_keep": "magicpig_source_sink4_local64_generated256",
+        "local_keep": 64,
+        "hash_local_keep": 64,
+        "gen_keep": 256,
+        "full_attention_layers": [],
+        "budget_match": True,
+    },
+    "magicpig_sourcefaithful_no_corr": {
+        "role": "sourcefaithful_appendix",
+        "variant": "source_faithful",
+        "fixed_keep": "magicpig_source_sink4_local64_generated256",
+        "local_keep": 64,
+        "hash_local_keep": 64,
+        "gen_keep": 256,
+        "full_attention_layers": [],
+        "budget_match": False,
+    },
+    "magicpig_sourcefaithful_full016_no_corr": {
+        "role": "sourcefaithful_appendix",
+        "variant": "source_faithful",
+        "fixed_keep": "magicpig_source_sink4_local64_generated256",
+        "local_keep": 64,
+        "hash_local_keep": 64,
+        "gen_keep": 256,
+        "full_attention_layers": [0, 16],
+        "budget_match": False,
+    },
+}
+
+
 def add_config_args(parser):
     parser.add_argument("--attn_type", type=str, default="RetroInfer",
                         choices=[
@@ -45,6 +89,7 @@ def add_config_args(parser):
                             "AnswerShareSumMinShared",
                             "AnswerShareMeanMaxMinSharedLam1p00",
                             "C25StaticMaskFullKV",
+                            *MAGICPIG_MP5_CONFIGS.keys(),
                         ], help="Attention method")
     parser.add_argument("--retrieval_budget", type=float, default=0.018, help="Retrieval budget")
     parser.add_argument("--estimation_budget", type=float, default=0.232, help="Estimation budget for RetroInfer")
@@ -93,6 +138,14 @@ def add_config_args(parser):
                         help="Self-Indexing source-style full-precision fixed tokens for the true fixed path.")
     parser.add_argument("--c25_selection_file", type=str, default="",
                         help="C25 static prompt-token selection JSON for C25StaticMaskFullKV.")
+    parser.add_argument("--magicpig_lsh_k", type=int, default=10,
+                        help="MagicPIG SimHash bits per table.")
+    parser.add_argument("--magicpig_lsh_l", type=int, default=150,
+                        help="MagicPIG number of LSH tables.")
+    parser.add_argument("--magicpig_seed", type=int, default=42,
+                        help="MagicPIG source-port deterministic hyperplane seed.")
+    parser.add_argument("--magicpig_collision_threshold", type=int, default=2,
+                        help="MagicPIG source collision threshold; official source uses collision count >= 2.")
     return parser
 
 
@@ -133,6 +186,10 @@ def generate_config(
     selfindex_normalize="median",
     selfindex_full_precision_tokens=64,
     c25_selection_file="",
+    magicpig_lsh_k=10,
+    magicpig_lsh_l=150,
+    magicpig_seed=42,
+    magicpig_collision_threshold=2,
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -367,6 +424,70 @@ def generate_config(
             "selection_file": str(c25_selection_file),
             "attention_uses_full_kv": True,
             "retro_default_budget_match": bool(retro_default_budget_match),
+        }
+    elif attn_type in MAGICPIG_MP5_CONFIGS:
+        method_config = dict(MAGICPIG_MP5_CONFIGS[attn_type])
+        _config[attn_type] = {
+            "method_name": attn_type,
+            "retrieval_budget": retrieval_budget,
+            "variant": method_config["variant"],
+            "role": method_config["role"],
+            "lsh_k": int(magicpig_lsh_k),
+            "lsh_l": int(magicpig_lsh_l),
+            "seed": int(magicpig_seed),
+            "sink_keep": 4,
+            "local_keep": int(method_config["local_keep"]),
+            "hash_local_keep": int(method_config["hash_local_keep"]),
+            "gen_keep": int(method_config["gen_keep"]),
+            "reference_gen_keep": int(signexp_gen_keep),
+            "generation_buffer_source_default": 256,
+            "collision_threshold": int(magicpig_collision_threshold),
+            "importance_correction": False,
+            "importance_correction_eps": 1e-4,
+            "importance_correction_scope": "disabled_for_selector_only_mp5",
+            "random_projector_scope": "system_global_shared",
+            "full_attention_layers": [int(x) for x in method_config["full_attention_layers"]],
+            "hash_table_scope": "per_layer_request_kv_head_lsh_table",
+            "per_kv_head_hash_table": True,
+            "query_head_to_kv_head_mapping": (
+                "floor(query_head / (num_attention_heads / num_key_value_heads))"
+            ),
+            "fill_policy": (
+                "relaxed_collision_then_position_fill"
+                if bool(method_config["budget_match"])
+                else "no_fill"
+            ),
+            "truncate_policy": (
+                "collision_count_desc_token_asc"
+                if bool(method_config["budget_match"])
+                else "unused_source_faithful_variable_nnz"
+            ),
+            "budget_match": bool(method_config["budget_match"]),
+            "budget_reference": (
+                "Native SignExpGlobalSink4CompOptimized prompt-visible target"
+                if bool(method_config["budget_match"])
+                else "source_faithful_variable_nnz_no_budget_match"
+            ),
+            "target_reference_method": "Native SignExpGlobalSink4CompOptimized",
+            "target_reference_preserve_mode": "retro_sink4_comp_gen",
+            "target_reference_retro_default_budget_match": False,
+            "fixed_keep": method_config["fixed_keep"],
+            "source_path": "official_system_path_primary",
+            "implementation_generation": "mp5_from_mp4_strict_no_corr",
+            "strict_alignment_status": "strict_source_aligned_centered_sparse_key_space",
+            "key_space_for_hash": "centered_prompt_middle_key",
+            "key_space_for_attention_logits": "official_centered_key",
+            "key_space_for_correction_dot": "official_centered_key",
+            "key_space_for_correction_norm": "official_centered_key",
+            "query_space_for_hash": "raw_query_l2_normalized",
+            "query_space_for_attention_logits": "raw_query",
+            "value_centering": "raw_value",
+            "fixed_tokens_corrected_or_not": "not_corrected",
+            "retro_default_budget_match_for_short": False,
+            "source_port_note": (
+                "Phase2-MP5 MagicPIG source-port in isolated Retro native runner; "
+                "K=10, L=150, collision>=2, system global random projector, no correction."
+            ),
         }
     
     if attn_type != "Full_Flash_Attn":

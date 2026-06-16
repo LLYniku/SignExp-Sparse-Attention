@@ -384,6 +384,10 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             selfindex_normalize=args.selfindex_normalize,
             selfindex_full_precision_tokens=args.selfindex_full_precision_tokens,
             c25_selection_file=args.c25_selection_file,
+            magicpig_lsh_k=args.magicpig_lsh_k,
+            magicpig_lsh_l=args.magicpig_lsh_l,
+            magicpig_seed=args.magicpig_seed,
+            magicpig_collision_threshold=args.magicpig_collision_threshold,
         )
         if args.visible_audit or attn_type in ANSWER_ORACLE_ATTN_TYPES:
             answer_alignment = locate_answer_token_positions(
@@ -660,6 +664,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                         if args.full_selector_probe and llm.last_full_selector_probe_summary is not None
                         else None
                     ),
+                    "magicpig_runtime_summary": getattr(llm, "last_magicpig_runtime_summary", None),
                 }, 
                 f, 
                 ensure_ascii=False
