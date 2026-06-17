@@ -211,9 +211,17 @@ class LLM:
             outputs_ids.append(output_ids)
 
         decode_end = time.time()
+        decode_elapsed = decode_end - decode_start
+        decode_steps = len(outputs_ids) - 1
+        if decode_steps > 0 and decode_elapsed > 0:
+            step_latency_ms = round(decode_elapsed * 1000 / decode_steps, 2)
+            throughput = round(self.batch_size * decode_steps / decode_elapsed, 2)
+        else:
+            step_latency_ms = "n/a"
+            throughput = "n/a"
         print(colored(
-            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / (len(outputs_ids) - 1), 2)} ms/step), "
-            f"Throughput: {round(self.batch_size * (len(outputs_ids) - 1) / (decode_end - decode_start), 2)} tokens/s",
+            f"Decoding latency: {round(decode_elapsed, 4)} s ({step_latency_ms} ms/step), "
+            f"Throughput: {throughput} tokens/s",
             'green'
         ))
 

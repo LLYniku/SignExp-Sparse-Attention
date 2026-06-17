@@ -7,6 +7,8 @@ import numpy as np
 import random
 import argparse
 import math
+import time
+from transformers import AutoConfig
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.append(PROJECT_ROOT)
@@ -24,6 +26,26 @@ model2maxlen = json.load(open("config/model2maxlen.json", "r"))
 # we design specific prompt format and max generation length for each task, feel free to modify them to optimize model output
 dataset2prompt = json.load(open("config/dataset2prompt.json", "r"))
 dataset2maxlen = json.load(open("config/dataset2maxlen.json", "r"))
+
+
+NO_ZH_16_TASKS = [
+    "qasper",
+    "multifieldqa_en",
+    "narrativeqa",
+    "hotpotqa",
+    "2wikimqa",
+    "musique",
+    "gov_report",
+    "qmsum",
+    "multi_news",
+    "trec",
+    "triviaqa",
+    "samsum",
+    "passage_count",
+    "passage_retrieval_en",
+    "lcc",
+    "repobench-p",
+]
 
 
 FULL_SELECTOR_METHOD_SPECS = {
@@ -262,9 +284,10 @@ def parse_args(args=None):
     parser = argparse.ArgumentParser()
     # overwrite model_name argument
     parser.add_argument('--model', type=str, default="llama-3-8b-1048k", 
-                        choices=["llama-3-8b-1048k", "qwen2.5-7b", "llama-3.1-8b", "qwen2.5-72b"])
+                        choices=sorted(model2path))
     parser.add_argument('--e', action='store_true', help="Evaluate on LongBench-E")
-    parser.add_argument('--task', type=str, required=True, help="task name. work when --e is false")
+    parser.add_argument('--task', type=str, required=True,
+                        help="task name, comma-separated tasks, or all_nozh16. work when --e is false")
     parser.add_argument("--num_examples", type=int, default=-1, help="num of example to evaluate. -1 for all.")
     parser.add_argument("--sample_ids", type=str, default="",
                         help="Comma-separated original dataset sample ids to run. Keeps isolated audit runs from touching full-task outputs.")
@@ -700,23 +723,58 @@ def load_model(model_path, max_len, dtype, device):
         if os.path.exists(local_model_path):
             model_path = local_model_path
 
-    if 'Llama' in model_path:
+    model_type = ""
+    architectures = ""
+    try:
+        cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        model_type = str(getattr(cfg, "model_type", "") or "").lower()
+        architectures = " ".join(getattr(cfg, "architectures", None) or []).lower()
+    except Exception as exc:
+        print(f"Warning: AutoConfig model type detection failed for {model_path}: {exc}")
+
+    model_path_lower = model_path.lower()
+    if model_type == "llama" or "llama" in architectures or "llama" in model_path_lower:
         llm = LlamaModel(model_path,
             max_length=max_len,
             dtype=dtype,
             device_map=device)
-    elif 'Qwen' in model_path:
+    elif model_type == "qwen2" or "qwen" in architectures or "qwen" in model_path_lower:
         llm = QwenModel(model_path,
             max_length=max_len,
             dtype=dtype,
             device_map=device)
     else:
-        raise ValueError(f"Unsupported model: {model_path}")
+        raise ValueError(f"Unsupported model: {model_path} (model_type={model_type}, architectures={architectures})")
 
     llm.tokenizer.pad_token = llm.tokenizer.eos_token
     llm.tokenizer.padding_side = "left"
     
     return llm
+
+
+def resolve_task_list(task_arg: str) -> list[str]:
+    task_arg = str(task_arg or "").strip()
+    if task_arg == "all_nozh16":
+        return list(NO_ZH_16_TASKS)
+    tasks = [part.strip() for part in task_arg.split(",") if part.strip()]
+    if not tasks:
+        raise ValueError("--task must name at least one dataset")
+    missing = [task for task in tasks if task not in dataset2prompt]
+    if missing:
+        raise ValueError(f"Unknown LongBench task(s): {missing}")
+    return tasks
+
+
+def write_phase3_runtime_record(record: dict) -> None:
+    runtime_path = os.environ.get("PHASE3_RUNTIME_JSONL", "").strip()
+    if not runtime_path:
+        return
+    runtime_dir = os.path.dirname(runtime_path)
+    if runtime_dir:
+        os.makedirs(runtime_dir, exist_ok=True)
+    with open(runtime_path, "a", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False)
+        f.write("\n")
 
 
 def parse_sample_ids(value: str) -> list[int] | None:
@@ -845,7 +903,7 @@ if __name__ == '__main__':
         datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "multi_news", \
             "trec", "triviaqa", "samsum", "passage_count", "passage_retrieval_en", "lcc", "repobench-p"]
     else:
-        datasets = [args.task]
+        datasets = resolve_task_list(args.task)
     
     # predict on each dataset
     pred_root = os.path.join(RESULT_ROOT, "pred")
@@ -906,11 +964,27 @@ if __name__ == '__main__':
                 )
         if completed_samples == len(data_all):
             print(f"Skipping {dataset}: existing output already covers {completed_samples} samples.")
+            write_phase3_runtime_record(
+                {
+                    "model": model_name,
+                    "attn_type": attn_type,
+                    "dataset": dataset,
+                    "out_path": out_path,
+                    "selected_samples": len(data_all),
+                    "completed_before": completed_samples,
+                    "run_samples": 0,
+                    "elapsed_sec": 0.0,
+                    "status": "skipped_complete",
+                    "stop_on_eos": bool(args.stop_on_eos),
+                    "ignore_eos": not bool(args.stop_on_eos),
+                }
+            )
             continue
         if completed_samples > 0:
             print(f"Resuming {dataset}: {completed_samples}/{len(data_all)} samples already exist.")
         run_data = data_all[completed_samples:]
 
+        dataset_start = time.time()
         get_pred(
             llm,
             run_data,
@@ -921,4 +995,19 @@ if __name__ == '__main__':
             args,
             dataset,
             sample_offset=completed_samples,
+        )
+        write_phase3_runtime_record(
+            {
+                "model": model_name,
+                "attn_type": attn_type,
+                "dataset": dataset,
+                "out_path": out_path,
+                "selected_samples": len(data_all),
+                "completed_before": completed_samples,
+                "run_samples": len(run_data),
+                "elapsed_sec": round(time.time() - dataset_start, 4),
+                "status": "complete" if len(run_data) + completed_samples == len(data_all) else "partial",
+                "stop_on_eos": bool(args.stop_on_eos),
+                "ignore_eos": not bool(args.stop_on_eos),
+            }
         )
