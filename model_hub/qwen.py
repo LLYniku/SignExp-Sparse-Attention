@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 import flashinfer
-from transformers import AutoTokenizer, Qwen2ForCausalLM, Qwen2Config
+from transformers import AutoTokenizer, Qwen2ForCausalLM, Qwen2Config, GenerationConfig
 from .LLM import LLM
 from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_cache_gpu
 from attn_hub import full_decode_attn, retroinfer_decode_attn, \
@@ -148,6 +148,10 @@ class QwenModel(LLM):
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name) if tokenizer is None else tokenizer
         self.config = Qwen2Config.from_pretrained(model_name)
+        try:
+            self.generation_config = GenerationConfig.from_pretrained(model_name)
+        except Exception:
+            self.generation_config = None
         self.num_layers = self.config.num_hidden_layers
         self.num_heads = self.config.num_attention_heads
         self.num_key_value_heads = self.config.num_key_value_heads

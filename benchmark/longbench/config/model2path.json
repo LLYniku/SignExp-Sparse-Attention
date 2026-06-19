@@ -1,8 +1,6 @@
 {
     "llama-3-8b-1048k": "/workspace/clusterkv/icml_paper/icml_study/server_runs/selector_outputs/phase3m1_dual_model_longbench_gpu23_20260617/model_repair/Llama-3-8B-Instruct-Gradient-1048k",
-    "llama-3-8b-1048k-local": "/workspace/clusterkv/icml_paper/icml_study/server_runs/selector_outputs/phase3m1_dual_model_longbench_gpu23_20260617/model_repair/Llama-3-8B-Instruct-Gradient-1048k",
     "llama-3.1-8b": "/models/Llama-3.1-8B-Instruct",
     "qwen2.5-7b": "/models/Qwen2.5-7B-Instruct",
-    "qwen2.5-7b-local": "/models/Qwen2.5-7B-Instruct",
     "qwen2.5-72b": "Qwen/Qwen2.5-72B-Instruct"
 }

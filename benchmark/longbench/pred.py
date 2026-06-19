@@ -7,12 +7,11 @@ import numpy as np
 import random
 import argparse
 import math
-import time
-from transformers import AutoConfig
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.append(PROJECT_ROOT)
 from model_hub import LlamaModel, QwenModel, add_model_args
+from model_hub.LLM import collect_active_eos_ids, decode_token_texts
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 from config import add_config_args, generate_config
@@ -27,8 +26,7 @@ model2maxlen = json.load(open("config/model2maxlen.json", "r"))
 dataset2prompt = json.load(open("config/dataset2prompt.json", "r"))
 dataset2maxlen = json.load(open("config/dataset2maxlen.json", "r"))
 
-
-NO_ZH_16_TASKS = [
+NOZH16_DATASETS = [
     "qasper",
     "multifieldqa_en",
     "narrativeqa",
@@ -45,6 +43,19 @@ NO_ZH_16_TASKS = [
     "passage_retrieval_en",
     "lcc",
     "repobench-p",
+]
+
+TEXT_STOP_MARKERS = [
+    "</s>",
+    "<|end_of_text|>",
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "user:",
+    "assistant:",
+    "USER:",
+    "ASSISTANT:",
 ]
 
 
@@ -113,6 +124,30 @@ def normalize_answers(answers) -> list[str]:
         elif answer is not None:
             normalized.append(str(answer))
     return [x for x in normalized if x]
+
+
+def eos_value_to_jsonable(value):
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        value = value.detach().cpu().tolist()
+    if isinstance(value, (list, tuple)):
+        return [eos_value_to_jsonable(item) for item in value]
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def count_text_stop_markers(text: str) -> dict[str, int]:
+    return {marker: int(str(text).count(marker)) for marker in TEXT_STOP_MARKERS}
+
+
+def prediction_token_len(tokenizer, text: str) -> int:
+    try:
+        return int(len(tokenizer(str(text), add_special_tokens=False)["input_ids"]))
+    except Exception:
+        return -1
 
 
 def locate_answer_token_positions(tokenizer, prompt: str, answers) -> dict:
@@ -284,7 +319,7 @@ def parse_args(args=None):
     parser = argparse.ArgumentParser()
     # overwrite model_name argument
     parser.add_argument('--model', type=str, default="llama-3-8b-1048k", 
-                        choices=sorted(model2path))
+                        choices=["llama-3-8b-1048k", "qwen2.5-7b", "llama-3.1-8b", "qwen2.5-72b"])
     parser.add_argument('--e', action='store_true', help="Evaluate on LongBench-E")
     parser.add_argument('--task', type=str, required=True,
                         help="task name, comma-separated tasks, or all_nozh16. work when --e is false")
@@ -382,6 +417,23 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
         inputs = llm.tokenizer([prompt], return_tensors="pt", padding=True)
         input_ids = inputs.input_ids
         attention_masks = inputs.attention_mask
+        active_eos_ids = collect_active_eos_ids(
+            tokenizer=llm.tokenizer,
+            config=getattr(llm, "config", None),
+            generation_config=getattr(llm, "generation_config", None),
+        )
+        active_eos_texts = decode_token_texts(llm.tokenizer, active_eos_ids)
+        if local_idx == 0:
+            print(
+                "Active EOS ids/texts:",
+                list(zip(active_eos_ids, active_eos_texts)),
+                "tokenizer=",
+                eos_value_to_jsonable(getattr(llm.tokenizer, "eos_token_id", None)),
+                "config=",
+                eos_value_to_jsonable(getattr(getattr(llm, "config", None), "eos_token_id", None)),
+                "generation_config=",
+                eos_value_to_jsonable(getattr(getattr(llm, "generation_config", None), "eos_token_id", None)),
+            )
 
         attn_config = generate_config(
             model2path[model_name], 
@@ -634,6 +686,8 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
 
         output = llm.tokenizer.batch_decode(out, skip_special_tokens=True)
         pred = output[0]
+        text_stop_markers = count_text_stop_markers(pred)
+        pred_token_len = prediction_token_len(llm.tokenizer, pred)
         
         torch.cuda.empty_cache()
         
@@ -647,6 +701,16 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "all_classes": json_obj["all_classes"], 
                     "length": json_obj["length"],
                     "sample_id": sample_id,
+                    "model": model_name,
+                    "dataset": dataset_name,
+                    "attn_type": attn_type,
+                    "max_new_tokens": int(max_new_tokens),
+                    "prompt_tokens": int(input_ids.shape[1]),
+                    "tokenizer_eos_token_id": eos_value_to_jsonable(getattr(llm.tokenizer, "eos_token_id", None)),
+                    "config_eos_token_id": eos_value_to_jsonable(getattr(getattr(llm, "config", None), "eos_token_id", None)),
+                    "generation_config_eos_token_id": eos_value_to_jsonable(getattr(getattr(llm, "generation_config", None), "eos_token_id", None)),
+                    "eos_token_ids_active": getattr(llm, "last_generation_active_eos_ids", active_eos_ids),
+                    "eos_token_texts_active": getattr(llm, "last_generation_active_eos_texts", active_eos_texts),
                     "budget_summary": llm.last_budget_summary if args.extract_budget_stats else None,
                     "topk_overlap_summary_file": (
                         llm.last_topk_overlap_summary.get("summary_file")
@@ -670,6 +734,11 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "generated_new_tokens": getattr(llm, "last_generated_new_tokens", None),
                     "generation_stop_reason": getattr(llm, "last_generation_stop_reason", None),
                     "eos_observed": getattr(llm, "last_generation_eos_observed", None),
+                    "generation_stop_eos_token_id": getattr(llm, "last_generation_stop_eos_token_id", None),
+                    "generation_stop_eos_token_text": getattr(llm, "last_generation_stop_eos_token_text", None),
+                    "text_stop_markers": text_stop_markers,
+                    "prediction_char_len": int(len(pred)),
+                    "prediction_token_len": pred_token_len,
                     "full_selector_audit_summary_files": (
                         {
                             name: summary.get("audit_file")
@@ -723,58 +792,23 @@ def load_model(model_path, max_len, dtype, device):
         if os.path.exists(local_model_path):
             model_path = local_model_path
 
-    model_type = ""
-    architectures = ""
-    try:
-        cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-        model_type = str(getattr(cfg, "model_type", "") or "").lower()
-        architectures = " ".join(getattr(cfg, "architectures", None) or []).lower()
-    except Exception as exc:
-        print(f"Warning: AutoConfig model type detection failed for {model_path}: {exc}")
-
-    model_path_lower = model_path.lower()
-    if model_type == "llama" or "llama" in architectures or "llama" in model_path_lower:
+    if 'Llama' in model_path:
         llm = LlamaModel(model_path,
             max_length=max_len,
             dtype=dtype,
             device_map=device)
-    elif model_type == "qwen2" or "qwen" in architectures or "qwen" in model_path_lower:
+    elif 'Qwen' in model_path:
         llm = QwenModel(model_path,
             max_length=max_len,
             dtype=dtype,
             device_map=device)
     else:
-        raise ValueError(f"Unsupported model: {model_path} (model_type={model_type}, architectures={architectures})")
+        raise ValueError(f"Unsupported model: {model_path}")
 
     llm.tokenizer.pad_token = llm.tokenizer.eos_token
     llm.tokenizer.padding_side = "left"
     
     return llm
-
-
-def resolve_task_list(task_arg: str) -> list[str]:
-    task_arg = str(task_arg or "").strip()
-    if task_arg == "all_nozh16":
-        return list(NO_ZH_16_TASKS)
-    tasks = [part.strip() for part in task_arg.split(",") if part.strip()]
-    if not tasks:
-        raise ValueError("--task must name at least one dataset")
-    missing = [task for task in tasks if task not in dataset2prompt]
-    if missing:
-        raise ValueError(f"Unknown LongBench task(s): {missing}")
-    return tasks
-
-
-def write_phase3_runtime_record(record: dict) -> None:
-    runtime_path = os.environ.get("PHASE3_RUNTIME_JSONL", "").strip()
-    if not runtime_path:
-        return
-    runtime_dir = os.path.dirname(runtime_path)
-    if runtime_dir:
-        os.makedirs(runtime_dir, exist_ok=True)
-    with open(runtime_path, "a", encoding="utf-8") as f:
-        json.dump(record, f, ensure_ascii=False)
-        f.write("\n")
 
 
 def parse_sample_ids(value: str) -> list[int] | None:
@@ -903,7 +937,12 @@ if __name__ == '__main__':
         datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "multi_news", \
             "trec", "triviaqa", "samsum", "passage_count", "passage_retrieval_en", "lcc", "repobench-p"]
     else:
-        datasets = resolve_task_list(args.task)
+        if args.task == "all_nozh16":
+            datasets = list(NOZH16_DATASETS)
+        elif "," in args.task:
+            datasets = [task.strip() for task in args.task.split(",") if task.strip()]
+        else:
+            datasets = [args.task]
     
     # predict on each dataset
     pred_root = os.path.join(RESULT_ROOT, "pred")
@@ -964,27 +1003,11 @@ if __name__ == '__main__':
                 )
         if completed_samples == len(data_all):
             print(f"Skipping {dataset}: existing output already covers {completed_samples} samples.")
-            write_phase3_runtime_record(
-                {
-                    "model": model_name,
-                    "attn_type": attn_type,
-                    "dataset": dataset,
-                    "out_path": out_path,
-                    "selected_samples": len(data_all),
-                    "completed_before": completed_samples,
-                    "run_samples": 0,
-                    "elapsed_sec": 0.0,
-                    "status": "skipped_complete",
-                    "stop_on_eos": bool(args.stop_on_eos),
-                    "ignore_eos": not bool(args.stop_on_eos),
-                }
-            )
             continue
         if completed_samples > 0:
             print(f"Resuming {dataset}: {completed_samples}/{len(data_all)} samples already exist.")
         run_data = data_all[completed_samples:]
 
-        dataset_start = time.time()
         get_pred(
             llm,
             run_data,
@@ -995,19 +1018,4 @@ if __name__ == '__main__':
             args,
             dataset,
             sample_offset=completed_samples,
-        )
-        write_phase3_runtime_record(
-            {
-                "model": model_name,
-                "attn_type": attn_type,
-                "dataset": dataset,
-                "out_path": out_path,
-                "selected_samples": len(data_all),
-                "completed_before": completed_samples,
-                "run_samples": len(run_data),
-                "elapsed_sec": round(time.time() - dataset_start, 4),
-                "status": "complete" if len(run_data) + completed_samples == len(data_all) else "partial",
-                "stop_on_eos": bool(args.stop_on_eos),
-                "ignore_eos": not bool(args.stop_on_eos),
-            }
         )

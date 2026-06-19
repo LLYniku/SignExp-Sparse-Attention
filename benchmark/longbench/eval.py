@@ -51,8 +51,19 @@ sub_categories = {
 
 def parse_args(args=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', type=str, default=None)
+    parser.add_argument('--model', type=str, default=None, 
+                        choices=["llama-3-8b-1048k", "qwen2.5-7b", "llama-3.1-8b", "qwen2.5-72b"])
     parser.add_argument("--attn_type", type=str, default="Full_Flash_Attn",
+                        choices=[
+                            "Full_Flash_Attn",
+                            "RetroInfer",
+                            "SignExpGlobalNoStatic",
+                            "SignExpGlobalNoStaticOptimized",
+                            "SignExpGlobalSteadyOptimized",
+                            "SignExpGlobalSink4CompOptimized",
+                            "QuestNativeLikeLastPage",
+                            "ExactTopKOptimized",
+                        ],
                         help="Attention method")
     parser.add_argument('--e', action='store_true', help="Evaluate on LongBench-E")
     return parser.parse_args(args)

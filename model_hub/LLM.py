@@ -5,6 +5,40 @@ from termcolor import colored
 from visible_audit_recorder import VisibleTokenAuditRecorder
 
 
+def _iter_eos_ids(value):
+    if value is None:
+        return
+    if isinstance(value, torch.Tensor):
+        value = value.detach().cpu().tolist()
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _iter_eos_ids(item)
+        return
+    try:
+        yield int(value)
+    except (TypeError, ValueError):
+        return
+
+
+def collect_active_eos_ids(tokenizer, config=None, generation_config=None):
+    eos_ids = []
+    for source in (generation_config, config, tokenizer):
+        if source is None:
+            continue
+        eos_ids.extend(_iter_eos_ids(getattr(source, "eos_token_id", None)))
+    return sorted(set(eos_ids))
+
+
+def decode_token_texts(tokenizer, token_ids):
+    texts = []
+    for token_id in token_ids:
+        try:
+            texts.append(tokenizer.decode([int(token_id)], skip_special_tokens=False))
+        except Exception:
+            texts.append("")
+    return texts
+
+
 class LLM:
     """
     A class representing the LLM (currently support Llama and Qwen).
@@ -165,8 +199,17 @@ class LLM:
     def inference(self, inputs_ids, do_sample=False, temperature=0.6, top_p=0.95, top_k=20, ignore_eos=True):
         outputs_ids = []    # multi iteration, multi request
         output_ids = []     # single iteration, multi request
+        active_eos_ids = collect_active_eos_ids(
+            tokenizer=self.tokenizer,
+            config=getattr(self, "config", None),
+            generation_config=getattr(self, "generation_config", None),
+        )
         self.last_generation_stop_reason = "max_new_tokens"
         self.last_generation_eos_observed = False
+        self.last_generation_stop_eos_token_id = None
+        self.last_generation_stop_eos_token_text = None
+        self.last_generation_active_eos_ids = list(active_eos_ids)
+        self.last_generation_active_eos_texts = decode_token_texts(self.tokenizer, active_eos_ids)
         self.last_generated_new_tokens = 0
         self.last_generation_ignore_eos = bool(ignore_eos)
         
@@ -188,40 +231,53 @@ class LLM:
         if self.attention_type == "RetroInfer":
             self.kv_cache.capture_cuda_graph()
         
-        # check if get EOS token during decoding
+        # check if generation reaches any standard EOS token from tokenizer/config/generation_config
         if not ignore_eos:
+            if not active_eos_ids:
+                raise ValueError("stop_on_eos=True but no EOS token ids were found from tokenizer/config/generation_config")
             end_of_text = torch.zeros((self.batch_size, 1), dtype=torch.bool, device=inputs_ids.device)
-            token_id_dtype = torch.int64 if not do_sample else torch.int32  # flashinfer returns int32
-            eos_token = torch.empty((self.batch_size, 1), dtype=token_id_dtype, device=inputs_ids.device).fill_(self.tokenizer.eos_token_id)
+            eos_tokens = torch.tensor(active_eos_ids, dtype=output_ids.dtype, device=output_ids.device)
+            eos_hits = torch.isin(output_ids, eos_tokens)
+            end_of_text |= eos_hits
+            if eos_hits.any():
+                eos_id = int(output_ids[eos_hits][0].item())
+                self.last_generation_eos_observed = True
+                self.last_generation_stop_eos_token_id = eos_id
+                self.last_generation_stop_eos_token_text = decode_token_texts(self.tokenizer, [eos_id])[0]
+            if end_of_text.all():
+                self.last_generation_stop_reason = "eos"
+                print(colored("All sequences have reached an active EOS token after prefill, stop decoding.", 'yellow'))
         
         # Decoding
         print("Start decoding ...")
         decode_start = time.time()
 
-        for _ in range(self.max_new_length-1):
-            logits = self.decode_forward(inputs_ids=output_ids)
-            output_ids = self.sampling(logits, do_sample=do_sample, temperature=temperature, top_p=top_p, top_k=top_k)
-            if not ignore_eos:
-                end_of_text |= (output_ids == eos_token)
-                if end_of_text.all():
-                    self.last_generation_stop_reason = "eos"
-                    self.last_generation_eos_observed = True
-                    print(colored("All sequences have reached EOS token, stop decoding.", 'yellow'))
-                    break
-            outputs_ids.append(output_ids)
+        if self.last_generation_stop_reason != "eos":
+            for _ in range(self.max_new_length-1):
+                logits = self.decode_forward(inputs_ids=output_ids)
+                output_ids = self.sampling(logits, do_sample=do_sample, temperature=temperature, top_p=top_p, top_k=top_k)
+                outputs_ids.append(output_ids)
+                if not ignore_eos:
+                    eos_hits = torch.isin(output_ids, eos_tokens)
+                    end_of_text |= eos_hits
+                    if eos_hits.any():
+                        self.last_generation_eos_observed = True
+                        if self.last_generation_stop_eos_token_id is None:
+                            eos_id = int(output_ids[eos_hits][0].item())
+                            self.last_generation_stop_eos_token_id = eos_id
+                            self.last_generation_stop_eos_token_text = decode_token_texts(self.tokenizer, [eos_id])[0]
+                    if end_of_text.all():
+                        self.last_generation_stop_reason = "eos"
+                        print(colored("All sequences have reached an active EOS token, stop decoding.", 'yellow'))
+                        break
 
         decode_end = time.time()
         decode_elapsed = decode_end - decode_start
-        decode_steps = len(outputs_ids) - 1
-        if decode_steps > 0 and decode_elapsed > 0:
-            step_latency_ms = round(decode_elapsed * 1000 / decode_steps, 2)
-            throughput = round(self.batch_size * decode_steps / decode_elapsed, 2)
-        else:
-            step_latency_ms = "n/a"
-            throughput = "n/a"
+        decode_steps = max(len(outputs_ids) - 1, 0)
         print(colored(
-            f"Decoding latency: {round(decode_elapsed, 4)} s ({step_latency_ms} ms/step), "
-            f"Throughput: {throughput} tokens/s",
+            f"Decoding latency: {round(decode_elapsed, 4)} s "
+            f"({round(decode_elapsed * 1000 / decode_steps, 2) if decode_steps else 0.0} ms/step), "
+            f"Throughput: {round(self.batch_size * decode_steps / decode_elapsed, 2) if decode_elapsed > 0 else 0.0} tokens/s",
             'green'
         ))
 
@@ -230,10 +286,12 @@ class LLM:
         self.last_generated_new_tokens = len(outputs_ids)
         outputs_ids_tensor = torch.cat(outputs_ids, dim=-1)
         if not ignore_eos:
-            self.last_generation_eos_observed = bool(
-                self.last_generation_eos_observed
-                or (outputs_ids_tensor == self.tokenizer.eos_token_id).any().item()
-            )
+            all_eos_hits = torch.isin(outputs_ids_tensor, eos_tokens)
+            self.last_generation_eos_observed = bool(self.last_generation_eos_observed or all_eos_hits.any().item())
+            if self.last_generation_stop_eos_token_id is None and all_eos_hits.any():
+                eos_id = int(outputs_ids_tensor[all_eos_hits][0].item())
+                self.last_generation_stop_eos_token_id = eos_id
+                self.last_generation_stop_eos_token_text = decode_token_texts(self.tokenizer, [eos_id])[0]
             if (
                 self.last_generation_stop_reason != "eos"
                 and self.last_generation_eos_observed
