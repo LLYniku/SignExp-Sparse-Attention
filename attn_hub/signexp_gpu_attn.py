@@ -1,0 +1,344 @@
+import contextlib
+import math
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from flash_attn import flash_attn_with_kvcache
+
+from .signexpglobal_attn import (
+    _build_ansmass_sweep_topk_indices,
+    _build_idf_weighted_signexp_scores,
+    _project_key_for_selector_score,
+    _repeat_kv,
+    _retro_retrieval_budget_tokens,
+    _signexpglobal_forced_indices_and_budget,
+    _signexpglobal_retro_default_forced_indices_and_budget,
+)
+
+
+def _event_time_ms(device: torch.device | str):
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    return start, end
+
+
+@contextlib.contextmanager
+def _profile_stage(records: dict[str, float], name: str, enabled: bool, device: torch.device | str):
+    if not enabled or not torch.cuda.is_available():
+        yield
+        return
+    start, end = _event_time_ms(device)
+    try:
+        yield
+    finally:
+        end.record()
+        end.synchronize()
+        records[name] = records.get(name, 0.0) + float(start.elapsed_time(end))
+
+
+def _device_int_tensor(value: int, device: torch.device | str) -> torch.Tensor:
+    return torch.tensor([int(value)], dtype=torch.int32, device=device)
+
+
+def _selected_token_stats(selected_idx: torch.Tensor, prompt_len: int) -> tuple[int, int, int]:
+    prompt_len = int(prompt_len)
+    selected_prompt = int((selected_idx < prompt_len).sum().item())
+    selected_generated = int(selected_idx.numel()) - selected_prompt
+    return int(selected_idx.numel()), selected_prompt, selected_generated
+
+
+def _select_shared_signexp_indices(
+    *,
+    query_row: torch.Tensor,
+    signexp_key_row: torch.Tensor,
+    cur_scores: torch.Tensor | None,
+    cur_len: int,
+    prompt_len: int,
+    head_dim: int,
+    config: dict[str, Any],
+    preserve_mode: str,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    retrieval_ratio = float(config.get("retrieval_budget", 0.018))
+    gen_keep = int(config.get("gen_keep", 1024))
+    retro_default_budget_match = bool(config.get("retro_default_budget_match", False))
+
+    if retro_default_budget_match:
+        (
+            forced_indices,
+            effective_budget,
+            static_compensation,
+            gen_visible_tokens,
+            _,
+            budget_components,
+        ) = _signexpglobal_retro_default_forced_indices_and_budget(
+            prompt_len=prompt_len,
+            cur_len=cur_len,
+            retrieval_budget=retrieval_ratio,
+            preserve_mode=preserve_mode,
+        )
+        retrieval_tokens = int(budget_components["retrieval_tokens"])
+    else:
+        retrieval_tokens = _retro_retrieval_budget_tokens(prompt_len, retrieval_ratio)
+        forced_indices, effective_budget, static_compensation, gen_visible_tokens, _ = (
+            _signexpglobal_forced_indices_and_budget(
+                prompt_len=prompt_len,
+                cur_len=cur_len,
+                retrieval_tokens=retrieval_tokens,
+                gen_keep=gen_keep,
+                preserve_mode=preserve_mode,
+            )
+        )
+        budget_components = None
+
+    if effective_budget >= cur_len:
+        selected_idx = torch.arange(cur_len, dtype=torch.long, device=query_row.device)
+    else:
+        selector_use_idf = bool(config.get("selector_use_idf", False))
+        if selector_use_idf:
+            scores = _build_idf_weighted_signexp_scores(
+                query_row,
+                signexp_key_row[:, :, :cur_len, :],
+                prompt_len,
+                head_dim,
+            )
+        else:
+            if cur_scores is None:
+                raise ValueError("cur_scores is required when selector_use_idf is false")
+            scores = cur_scores
+
+        selected_idx = _build_ansmass_sweep_topk_indices(
+            scores,
+            effective_budget,
+            forced_indices,
+            str(config.get("shared_selection_rule", "rank_major_union")),
+            alpha=float(config.get("selector_alpha", 0.75)),
+            beta=float(config.get("selector_beta", 0.5)),
+            gamma=float(config.get("selector_gamma", 0.0)),
+            anchor_frac=float(config.get("selector_anchor_frac", 0.5)),
+            halo_width=int(config.get("selector_halo_width", 0)),
+            noise_prior=None,
+            generic_prior=None,
+            sort_indices=True,
+        )[0]
+
+    metadata = {
+        "forced_indices": forced_indices,
+        "effective_budget": int(effective_budget),
+        "retrieval_tokens": int(retrieval_tokens),
+        "static_compensation": int(static_compensation),
+        "gen_visible_tokens": int(gen_visible_tokens),
+        "budget_components": budget_components,
+    }
+    return selected_idx, metadata
+
+
+def signexp_select_indices_for_parity(
+    query_states: torch.Tensor,
+    signexp_key_states: torch.Tensor,
+    valid_len: torch.Tensor,
+    prompt_lengths: torch.Tensor,
+    config: dict[str, Any],
+    preserve_mode: str = "retro_sink4_comp_gen",
+) -> list[dict[str, Any]]:
+    """Expose the fast-path selector for smoke parity scripts.
+
+    Shapes follow the internal attention layout:
+    query_states: [B, H, 1, D]
+    signexp_key_states: [B, H, T, D]
+    """
+    head_dim = int(query_states.shape[-1])
+    signexp_scores = torch.matmul(
+        query_states,
+        signexp_key_states.transpose(2, 3),
+    ) / math.sqrt(head_dim)
+
+    rows = []
+    bsz = int(query_states.shape[0])
+    for bdx in range(bsz):
+        cur_len = int(valid_len[bdx].item())
+        prompt_len = max(0, min(int(prompt_lengths[bdx].item()), cur_len))
+        selected_idx, metadata = _select_shared_signexp_indices(
+            query_row=query_states[bdx : bdx + 1],
+            signexp_key_row=signexp_key_states[bdx : bdx + 1, :, :cur_len, :],
+            cur_scores=signexp_scores[bdx : bdx + 1, :, :, :cur_len],
+            cur_len=cur_len,
+            prompt_len=prompt_len,
+            head_dim=head_dim,
+            config=config,
+            preserve_mode=preserve_mode,
+        )
+        rows.append({"batch_idx": bdx, "selected_idx": selected_idx, **metadata})
+    return rows
+
+
+def _compact_attention_torch(
+    query_row: torch.Tensor,
+    key_row_repeated: torch.Tensor,
+    value_row_repeated: torch.Tensor,
+    selected_idx: torch.Tensor,
+) -> torch.Tensor:
+    cur_key = key_row_repeated.index_select(2, selected_idx)
+    cur_value = value_row_repeated.index_select(2, selected_idx)
+    head_dim = int(query_row.shape[-1])
+    attn = torch.matmul(query_row, cur_key.transpose(2, 3)) / math.sqrt(head_dim)
+    probs = F.softmax(attn, dim=-1, dtype=torch.float32).to(query_row.dtype)
+    return torch.matmul(probs, cur_value)
+
+
+def _compact_attention_flash(
+    query_row: torch.Tensor,
+    key_row_kv: torch.Tensor,
+    value_row_kv: torch.Tensor,
+    selected_idx: torch.Tensor,
+) -> torch.Tensor:
+    cur_key = key_row_kv.index_select(2, selected_idx).transpose(1, 2).contiguous()
+    cur_value = value_row_kv.index_select(2, selected_idx).transpose(1, 2).contiguous()
+    q = query_row.transpose(1, 2).contiguous()
+    out = flash_attn_with_kvcache(
+        q=q,
+        k_cache=cur_key,
+        v_cache=cur_value,
+        cache_seqlens=_device_int_tensor(int(selected_idx.numel()), q.device),
+    )
+    return out.transpose(1, 2).contiguous()
+
+
+def signexp_gpu_only_fastpath_decode_attn(
+    query_states,
+    key_states,
+    value_states,
+    layer_idx,
+    full_attn_cache,
+    signexpglobal_config,
+):
+    """GPU-only SignExp fast-path prototype.
+
+    This keeps the SignExpGlobalSink4CompOptimized selector semantics intact:
+    the same forced-token policy, retrieval budget, shared rank-major union,
+    and FP16 high-bit key proxy are used. The implementation is a PyTorch/
+    FlashAttention prototype, not a custom CUDA top-k or gather kernel.
+    """
+    preserve_mode = str(signexpglobal_config.get("preserve_mode", "retro_sink4_comp_gen"))
+    backend = str(signexpglobal_config.get("signexp_fast_backend", "torch")).lower()
+    profile_enabled = bool(signexpglobal_config.get("phase2sys1_profile", False))
+    method_name = str(signexpglobal_config.get("method_name", "SignExpGpuOnlyFastPath"))
+
+    valid_len = (
+        full_attn_cache.valid_length
+        if layer_idx == full_attn_cache.layer_num - 1
+        else full_attn_cache.valid_length + 1
+    )
+    max_valid_len = int(valid_len.max().item()) if torch.is_tensor(valid_len) else int(valid_len)
+
+    query_h = query_states.transpose(1, 2).contiguous()
+    key_kv = key_states[:, :max_valid_len, :, :].transpose(1, 2).contiguous()
+    value_kv = value_states[:, :max_valid_len, :, :].transpose(1, 2).contiguous()
+
+    signexp_key_cache = getattr(full_attn_cache, "signexp_key_cache", None)
+    if signexp_key_cache is not None:
+        signexp_key_kv = signexp_key_cache[layer_idx][:, :max_valid_len, :, :].transpose(1, 2).contiguous()
+    else:
+        signexp_key_kv = _project_key_for_selector_score(
+            key_kv,
+            int(signexpglobal_config.get("signexp_keep_bits", 2)),
+            str(signexpglobal_config.get("signexp_score_mode", "signexp")),
+        )
+
+    num_heads = int(query_h.shape[1])
+    num_kv_heads = int(key_kv.shape[1])
+    n_rep = num_heads // num_kv_heads
+    signexp_key_h = _repeat_kv(signexp_key_kv, n_rep)
+    key_h = None
+    value_h = None
+    if backend != "flash":
+        key_h = _repeat_kv(key_kv, n_rep)
+        value_h = _repeat_kv(value_kv, n_rep)
+
+    bsz = int(query_h.shape[0])
+    prompt_lengths = getattr(full_attn_cache, "prompt_length", None)
+    if prompt_lengths is None:
+        prompt_lengths = torch.full((bsz,), max_valid_len, dtype=torch.int32, device=query_h.device)
+    prompt_lengths = prompt_lengths.to(query_h.device)
+    valid_len = valid_len.to(query_h.device) if torch.is_tensor(valid_len) else torch.full(
+        (bsz,), int(valid_len), dtype=torch.int32, device=query_h.device
+    )
+
+    stage_totals: dict[str, float] = {}
+    head_dim = int(query_h.shape[-1])
+    with _profile_stage(stage_totals, "selector_score_ms", profile_enabled, query_h.device):
+        signexp_scores = torch.matmul(query_h, signexp_key_h.transpose(2, 3)) / math.sqrt(head_dim)
+
+    output_rows = []
+    selected_meta = []
+    for bdx in range(bsz):
+        cur_len = int(valid_len[bdx].item())
+        prompt_len = max(0, min(int(prompt_lengths[bdx].item()), cur_len))
+
+        with _profile_stage(stage_totals, "fixed_merge_ms", profile_enabled, query_h.device):
+            cur_query = query_h[bdx : bdx + 1]
+            cur_signexp_key = signexp_key_h[bdx : bdx + 1, :, :cur_len, :]
+            cur_scores = signexp_scores[bdx : bdx + 1, :, :, :cur_len]
+
+        with _profile_stage(stage_totals, "selector_topk_ms", profile_enabled, query_h.device):
+            selected_idx, metadata = _select_shared_signexp_indices(
+                query_row=cur_query,
+                signexp_key_row=cur_signexp_key,
+                cur_scores=cur_scores,
+                cur_len=cur_len,
+                prompt_len=prompt_len,
+                head_dim=head_dim,
+                config=signexpglobal_config,
+                preserve_mode=preserve_mode,
+            )
+
+        visible, selected_prompt, selected_generated = _selected_token_stats(selected_idx, prompt_len)
+        selected_meta.append(
+            {
+                "batch_idx": int(bdx),
+                "layer_idx": int(layer_idx),
+                "cur_len": int(cur_len),
+                "prompt_len": int(prompt_len),
+                "visible_tokens": int(visible),
+                "selected_prompt_tokens": int(selected_prompt),
+                "generated_tokens": int(selected_generated),
+                "effective_budget": int(metadata["effective_budget"]),
+                "retrieval_tokens": int(metadata["retrieval_tokens"]),
+            }
+        )
+
+        with _profile_stage(stage_totals, "gather_concat_ms", profile_enabled, query_h.device):
+            if backend == "flash":
+                cur_key_kv = key_kv[bdx : bdx + 1, :, :cur_len, :]
+                cur_value_kv = value_kv[bdx : bdx + 1, :, :cur_len, :]
+            else:
+                cur_key_h = key_h[bdx : bdx + 1, :, :cur_len, :]
+                cur_value_h = value_h[bdx : bdx + 1, :, :cur_len, :]
+
+        with _profile_stage(stage_totals, "flash_decode_ms", profile_enabled, query_h.device):
+            if backend == "flash":
+                output_rows.append(
+                    _compact_attention_flash(cur_query, cur_key_kv, cur_value_kv, selected_idx)
+                )
+            else:
+                output_rows.append(
+                    _compact_attention_torch(cur_query, cur_key_h, cur_value_h, selected_idx)
+                )
+
+    if profile_enabled:
+        records = getattr(full_attn_cache, "phase2sys1_signexp_latency_records", None)
+        if records is None:
+            records = []
+            full_attn_cache.phase2sys1_signexp_latency_records = records
+        for meta in selected_meta:
+            records.append(
+                {
+                    "method": method_name,
+                    "backend": backend,
+                    **meta,
+                    **stage_totals,
+                }
+            )
+
+    return torch.cat(output_rows, dim=0).transpose(1, 2).contiguous()

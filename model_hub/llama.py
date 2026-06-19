@@ -31,6 +31,7 @@ from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      signonly_fullkv_decode_attn, \
                      signonly_selfindex_paper_mean_centered_fullkv_decode_attn, \
                      signonly_selfindex_source_median_centered_fullkv_decode_attn, \
+                     signexp_gpu_only_fastpath_decode_attn, \
                      c25_static_mask_fullkv_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import llama_31_8b_8_thresholds, llama_3_8b_8_thresholds
@@ -41,6 +42,7 @@ SIGNEXPGLOBAL_ATTN_TYPES = (
     'SignExpGlobalNoStaticOptimized',
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
+    'SignExpGpuOnlyFastPath',
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
     'SignExpGlobalSink4CompLayerMaxSharedOptimized',
@@ -53,6 +55,7 @@ SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES = (
     'SignExpGlobalNoStaticOptimized',
     'SignExpGlobalSteadyOptimized',
     'SignExpGlobalSink4CompOptimized',
+    'SignExpGpuOnlyFastPath',
     'SignExpGlobalSink4CompPerHeadOptimized',
     'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
     'SignExpGlobalSink4CompLayerMaxSharedOptimized',
@@ -448,6 +451,11 @@ class LlamaModel(LLM):
             )
         elif self.attention_type == 'SignExpGlobalSink4CompOptimized':
             attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGpuOnlyFastPath':
+            attn_out = signexp_gpu_only_fastpath_decode_attn(
                 query_states, key_states, value_states, layer_idx,
                 self.kv_cache, self.signexpglobal_config
             )

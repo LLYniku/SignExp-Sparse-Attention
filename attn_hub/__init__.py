@@ -13,6 +13,7 @@ from .signexpglobal_attn import (
     signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn,
     signexpglobal_steady_optimized_decode_attn,
 )
+from .signexp_gpu_attn import signexp_gpu_only_fastpath_decode_attn
 from .quest_native_attn import quest_native_like_lastpage_decode_attn
 from .exact_topk_attn import (
     exact_topk_optimized_decode_attn,

@@ -20,6 +20,7 @@ def add_config_args(parser):
                             "SignExpGlobalNoStaticOptimized",
                             "SignExpGlobalSteadyOptimized",
                             "SignExpGlobalSink4CompOptimized",
+                            "SignExpGpuOnlyFastPath",
                             "SignExpGlobalSink4CompPerHeadOptimized",
                             "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
                             "SignExpGlobalSink4CompLayerMaxSharedOptimized",
@@ -61,6 +62,10 @@ def add_config_args(parser):
                         help="Write native SignExpGlobalNoStatic per-layer per-step visible-token logs.")
     parser.add_argument("--signexp_layer_step_log_dir", type=str, default="results/signexp_layer_step_logs",
                         help="Output directory for native SignExpGlobalNoStatic visible-token logs.")
+    parser.add_argument("--signexp_fast_backend", type=str, default="torch", choices=["torch", "flash"],
+                        help="Backend for SignExpGpuOnlyFastPath compact attention.")
+    parser.add_argument("--phase2sys1_profile", action="store_true",
+                        help="Collect CUDA-event SignExp fast-path stage timing records.")
     parser.add_argument("--quest_chunk_size", type=int, default=16,
                         help="Page/chunk size for native QuestNativeLikeLastPage.")
     parser.add_argument("--quest_gen_keep", type=int, default=1024,
@@ -129,6 +134,8 @@ def generate_config(
     c21_selector_halo_width=0,
     c21_selector_use_idf=False,
     c21_signexp_score_mode="signexp",
+    signexp_fast_backend="torch",
+    phase2sys1_profile=False,
     answer_oracle_random_seed=20260527,
     selfindex_normalize="median",
     selfindex_full_precision_tokens=64,
@@ -168,6 +175,7 @@ def generate_config(
         "SignExpGlobalNoStaticOptimized",
         "SignExpGlobalSteadyOptimized",
         "SignExpGlobalSink4CompOptimized",
+        "SignExpGpuOnlyFastPath",
         "SignExpGlobalSink4CompPerHeadOptimized",
         "SignExpHybridSharedAlpha0p50Sink4CompOptimized",
         "SignExpGlobalSink4CompLayerMaxSharedOptimized",
@@ -181,6 +189,7 @@ def generate_config(
             "SignExpGlobalNoStaticOptimized": "retro_no_static_gen",
             "SignExpGlobalSteadyOptimized": "retro_steady_gen",
             "SignExpGlobalSink4CompOptimized": "retro_sink4_comp_gen",
+            "SignExpGpuOnlyFastPath": "retro_sink4_comp_gen",
             "SignExpGlobalSink4CompPerHeadOptimized": "retro_sink4_comp_gen",
             "SignExpHybridSharedAlpha0p50Sink4CompOptimized": "retro_sink4_comp_gen",
             "SignExpGlobalSink4CompLayerMaxSharedOptimized": "retro_sink4_comp_gen",
@@ -209,6 +218,17 @@ def generate_config(
                 retro_default_budget_match or attn_type in extra_to_retrieval_types
             ),
         }
+        if attn_type == "SignExpGpuOnlyFastPath":
+            _config[attn_type].update(
+                {
+                    "method_name": "SignExpGpuOnlyFastPath",
+                    "signexp_fast_backend": str(signexp_fast_backend),
+                    "phase2sys1_profile": bool(phase2sys1_profile),
+                    "gpu_only": True,
+                    "implementation": "pytorch_vectorized_fastpath",
+                    "reference_method": "SignExpGlobalSink4CompOptimized",
+                }
+            )
         if attn_type in C19_SIGNEXP_EXTRA_CONFIGS:
             _config[attn_type].update(C19_SIGNEXP_EXTRA_CONFIGS[attn_type])
         if attn_type == "SignExpGlobalSink4CompLayerMaxSharedOptimized":

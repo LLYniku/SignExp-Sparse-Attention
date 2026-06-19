@@ -71,9 +71,32 @@ if __name__ == "__main__":
     max_len = input_len + gen_len
     print(colored(f"Input length: {input_len}, Gen length: {gen_len}", 'yellow'))
 
-    attn_config = generate_config(model_name, input_len, attn_type, 
-                                  float(args.retrieval_budget), float(args.estimation_budget), float(args.cache_ratio),
-                                  args.use_cuda_graph, args.gpu_only)
+    attn_config = generate_config(
+        model_name,
+        input_len,
+        attn_type,
+        retrieval_budget=float(args.retrieval_budget),
+        estimation_budget=float(args.estimation_budget),
+        cache_ratio=float(args.cache_ratio),
+        use_cuda_graph=args.use_cuda_graph,
+        gpu_only=args.gpu_only,
+        force_sparse_short_input=getattr(args, "force_sparse_short_input", False),
+        signexp_keep_bits=getattr(args, "signexp_keep_bits", 2),
+        signexp_gen_keep=getattr(args, "signexp_gen_keep", 1024),
+        quest_chunk_size=getattr(args, "quest_chunk_size", 16),
+        quest_gen_keep=getattr(args, "quest_gen_keep", 1024),
+        retro_default_budget_match=getattr(args, "retro_default_budget_match", False),
+        c21_selector_rule=getattr(args, "c21_selector_rule", "rank_major_union"),
+        c21_selector_alpha=getattr(args, "c21_selector_alpha", 0.50),
+        c21_selector_beta=getattr(args, "c21_selector_beta", 0.50),
+        c21_selector_gamma=getattr(args, "c21_selector_gamma", 0.00),
+        c21_selector_anchor_frac=getattr(args, "c21_selector_anchor_frac", 0.50),
+        c21_selector_halo_width=getattr(args, "c21_selector_halo_width", 0),
+        c21_selector_use_idf=getattr(args, "c21_selector_use_idf", False),
+        c21_signexp_score_mode=getattr(args, "c21_signexp_score_mode", "signexp"),
+        signexp_fast_backend=getattr(args, "signexp_fast_backend", "torch"),
+        phase2sys1_profile=getattr(args, "phase2sys1_profile", False),
+    )
     llm = load_model(model_name, max_len, dtype, device)
 
     out = llm.generate(
