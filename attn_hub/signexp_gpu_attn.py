@@ -27,6 +27,14 @@ from .signexpglobal_attn import (
     _signexpglobal_retro_default_forced_indices_and_budget,
 )
 
+try:
+    from .signexp_deep_fused_cuda import signexp_rank_major_union_cuda
+except Exception as exc:  # pragma: no cover - import succeeds only when extension deps exist
+    signexp_rank_major_union_cuda = None
+    _SIGNEXP_DEEP_FUSED_IMPORT_ERROR = repr(exc)
+else:
+    _SIGNEXP_DEEP_FUSED_IMPORT_ERROR = None
+
 
 def _event_time_ms(device: torch.device | str):
     start = torch.cuda.Event(enable_timing=True)
@@ -423,6 +431,85 @@ def _select_shared_signexp_indices(
     return selected_idx, metadata
 
 
+def _select_shared_signexp_indices_deep_cuda(
+    *,
+    cur_scores: torch.Tensor,
+    cur_len: int,
+    prompt_len: int,
+    config: dict[str, Any],
+    preserve_mode: str,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    if signexp_rank_major_union_cuda is None:
+        raise RuntimeError(
+            "SignExp deep fused CUDA extension is unavailable: "
+            f"{_SIGNEXP_DEEP_FUSED_IMPORT_ERROR}"
+        )
+    selector_rule = str(config.get("shared_selection_rule", "rank_major_union"))
+    if selector_rule != "rank_major_union":
+        raise ValueError(
+            "SignExp deep fused CUDA path currently only supports "
+            f"rank_major_union, got {selector_rule!r}"
+        )
+    if bool(config.get("selector_use_idf", False)):
+        raise ValueError("SignExp deep fused CUDA path does not support selector_use_idf")
+
+    retrieval_ratio = float(config.get("retrieval_budget", 0.018))
+    gen_keep = int(config.get("gen_keep", 1024))
+    retro_default_budget_match = bool(config.get("retro_default_budget_match", False))
+
+    if retro_default_budget_match:
+        (
+            forced_indices,
+            effective_budget,
+            static_compensation,
+            gen_visible_tokens,
+            _,
+            budget_components,
+        ) = _signexpglobal_retro_default_forced_indices_and_budget(
+            prompt_len=prompt_len,
+            cur_len=cur_len,
+            retrieval_budget=retrieval_ratio,
+            preserve_mode=preserve_mode,
+        )
+        retrieval_tokens = int(budget_components["retrieval_tokens"])
+    else:
+        retrieval_tokens = _retro_retrieval_budget_tokens(prompt_len, retrieval_ratio)
+        forced_indices, effective_budget, static_compensation, gen_visible_tokens, _ = (
+            _signexpglobal_forced_indices_and_budget(
+                prompt_len=prompt_len,
+                cur_len=cur_len,
+                retrieval_tokens=retrieval_tokens,
+                gen_keep=gen_keep,
+                preserve_mode=preserve_mode,
+            )
+        )
+        budget_components = None
+
+    if effective_budget >= cur_len:
+        selected_idx = torch.arange(cur_len, dtype=torch.long, device=cur_scores.device)
+    else:
+        forced_tensor = torch.tensor(
+            [int(x) for x in forced_indices if 0 <= int(x) < int(cur_len)],
+            dtype=torch.long,
+            device=cur_scores.device,
+        )
+        selected_idx = signexp_rank_major_union_cuda(
+            cur_scores[0, :, 0, :cur_len],
+            int(effective_budget),
+            forced_tensor,
+        )
+
+    metadata = {
+        "forced_indices": forced_indices,
+        "effective_budget": int(effective_budget),
+        "retrieval_tokens": int(retrieval_tokens),
+        "static_compensation": int(static_compensation),
+        "gen_visible_tokens": int(gen_visible_tokens),
+        "budget_components": budget_components,
+    }
+    return selected_idx, metadata
+
+
 def signexp_select_indices_for_parity(
     query_states: torch.Tensor,
     signexp_key_states: torch.Tensor,
@@ -502,6 +589,23 @@ def _compact_attention_flash(
     return out.transpose(1, 2).contiguous()
 
 
+def _compact_attention_flash_from_buffers(
+    query_row: torch.Tensor,
+    cur_key: torch.Tensor,
+    cur_value: torch.Tensor,
+) -> torch.Tensor:
+    q = query_row.transpose(1, 2).contiguous()
+    k_cache = cur_key.transpose(1, 2).contiguous()
+    v_cache = cur_value.transpose(1, 2).contiguous()
+    out = flash_attn_with_kvcache(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cache_seqlens=_device_int_tensor(int(cur_key.shape[2]), q.device),
+    )
+    return out.transpose(1, 2).contiguous()
+
+
 def signexp_gpu_only_fastpath_decode_attn(
     query_states,
     key_states,
@@ -514,18 +618,22 @@ def signexp_gpu_only_fastpath_decode_attn(
 
     This keeps the SignExpGlobalSink4CompOptimized selector semantics intact:
     the same forced-token policy, retrieval budget, shared rank-major union,
-    and FP16 high-bit key proxy are used. The default Triton backend uses the
-    Triton gather kernel but keeps PyTorch selector scores because the Triton
-    score prototype is rank-sensitive under bf16 and can change top-k ties.
+    and FP16 high-bit key proxy are used. The SYS4 deep_triton backend is an
+    experimental path that uses Triton score, a CUDA/Thrust rank-major union,
+    Triton gather, and FlashAttention over compact buffers.
     """
     preserve_mode = str(signexpglobal_config.get("preserve_mode", "retro_sink4_comp_gen"))
     backend = str(signexpglobal_config.get("signexp_fast_backend", "torch")).lower()
-    if backend not in {"torch", "flash", "triton"}:
+    if backend not in {"torch", "flash", "triton", "deep_triton"}:
         raise ValueError(f"Unsupported SignExpGpuOnlyFastPath backend: {backend}")
     profile_enabled = bool(signexpglobal_config.get("phase2sys1_profile", False))
     method_name = str(signexpglobal_config.get("method_name", "SignExpGpuOnlyFastPath"))
-    use_triton_score = backend == "triton" and bool(signexpglobal_config.get("signexp_triton_score", False))
-    use_triton_gather = backend == "triton"
+    use_deep_union = backend == "deep_triton"
+    use_triton_score = (
+        (backend == "triton" and bool(signexpglobal_config.get("signexp_triton_score", False)))
+        or use_deep_union
+    )
+    use_triton_gather = backend in {"triton", "deep_triton"}
 
     valid_len = (
         full_attn_cache.valid_length
@@ -590,16 +698,25 @@ def signexp_gpu_only_fastpath_decode_attn(
             cur_scores = signexp_scores[bdx : bdx + 1, :, :, :cur_len]
 
         with _profile_stage(stage_totals, "selector_topk_ms", profile_enabled, query_h.device):
-            selected_idx, metadata = _select_shared_signexp_indices(
-                query_row=cur_query,
-                signexp_key_row=cur_signexp_key,
-                cur_scores=cur_scores,
-                cur_len=cur_len,
-                prompt_len=prompt_len,
-                head_dim=head_dim,
-                config=signexpglobal_config,
-                preserve_mode=preserve_mode,
-            )
+            if use_deep_union:
+                selected_idx, metadata = _select_shared_signexp_indices_deep_cuda(
+                    cur_scores=cur_scores,
+                    cur_len=cur_len,
+                    prompt_len=prompt_len,
+                    config=signexpglobal_config,
+                    preserve_mode=preserve_mode,
+                )
+            else:
+                selected_idx, metadata = _select_shared_signexp_indices(
+                    query_row=cur_query,
+                    signexp_key_row=cur_signexp_key,
+                    cur_scores=cur_scores,
+                    cur_len=cur_len,
+                    prompt_len=prompt_len,
+                    head_dim=head_dim,
+                    config=signexpglobal_config,
+                    preserve_mode=preserve_mode,
+                )
 
         gen_count = max(0, cur_len - prompt_len)
         sample_ids = signexpglobal_config.get("sample_ids")
@@ -679,7 +796,9 @@ def signexp_gpu_only_fastpath_decode_attn(
                 )
             elif use_triton_gather:
                 output_rows.append(
-                    _compact_attention_from_buffers(cur_query, cur_key_compact, cur_value_compact)
+                    _compact_attention_flash_from_buffers(cur_query, cur_key_compact, cur_value_compact)
+                    if use_deep_union
+                    else _compact_attention_from_buffers(cur_query, cur_key_compact, cur_value_compact)
                 )
             else:
                 output_rows.append(
@@ -697,9 +816,13 @@ def signexp_gpu_only_fastpath_decode_attn(
                     "method": method_name,
                     "backend": backend,
                     "score_backend": "triton" if use_triton_score else "torch_matmul",
-                    "topk_backend": "torch_topk_union",
+                    "topk_backend": "cuda_thrust_rank_major_union" if use_deep_union else "torch_topk_union",
                     "gather_backend": "triton" if use_triton_gather else ("torch_index_select" if backend == "torch" else "torch_index_select_before_flash"),
-                    "attention_backend": "torch_matmul_softmax" if backend != "flash" else "flash_attn_with_kvcache",
+                    "attention_backend": (
+                        "flash_attn_compact_buffers"
+                        if use_deep_union
+                        else ("torch_matmul_softmax" if backend != "flash" else "flash_attn_with_kvcache")
+                    ),
                     **meta,
                     **stage_totals,
                 }
