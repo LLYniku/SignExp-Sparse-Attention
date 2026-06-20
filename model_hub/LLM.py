@@ -169,6 +169,7 @@ class LLM:
         self.last_generation_eos_observed = False
         self.last_generated_new_tokens = 0
         self.last_generation_ignore_eos = bool(ignore_eos)
+        self.last_timing_summary = None
         
         # Prefilling
         print("Start prefilling ...")
@@ -211,13 +212,23 @@ class LLM:
             outputs_ids.append(output_ids)
 
         decode_end = time.time()
+        generated_steps = max(0, len(outputs_ids) - 1)
         print(colored(
-            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / (len(outputs_ids) - 1), 2)} ms/step), "
-            f"Throughput: {round(self.batch_size * (len(outputs_ids) - 1) / (decode_end - decode_start), 2)} tokens/s",
+            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / max(1, generated_steps), 2)} ms/step), "
+            f"Throughput: {round(self.batch_size * generated_steps / max(1e-12, decode_end - decode_start), 2)} tokens/s",
             'green'
         ))
 
         print(colored(f"End2End Latency: {round((prefill_end - prefill_start + decode_end - decode_start), 4)} s\n", 'green'))
+        self.last_timing_summary = {
+            "prefill_s": float(prefill_end - prefill_start),
+            "decode_s": float(decode_end - decode_start),
+            "end2end_s": float(prefill_end - prefill_start + decode_end - decode_start),
+            "decode_steps": int(generated_steps),
+            "generated_new_tokens": int(len(outputs_ids)),
+            "batch_size": int(self.batch_size),
+            "decode_tokens_per_s": float(self.batch_size * generated_steps / max(1e-12, decode_end - decode_start)),
+        }
         
         self.last_generated_new_tokens = len(outputs_ids)
         outputs_ids_tensor = torch.cat(outputs_ids, dim=-1)

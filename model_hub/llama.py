@@ -358,6 +358,7 @@ class LlamaModel(LLM):
                     num_gpus = self.num_gpus,
                     model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
                 )
+                self.kv_cache.phase2sys2_profile = bool(retroinfer_config.get("phase2sys2_profile", False))
             else:   # Offload version
                 self.kv_cache = retroinfer_cache(
                     valid_start = valid_start,

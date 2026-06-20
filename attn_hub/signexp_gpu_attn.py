@@ -10,6 +10,7 @@ from .signexpglobal_attn import (
     _build_ansmass_sweep_topk_indices,
     _build_idf_weighted_signexp_scores,
     _project_key_for_selector_score,
+    _record_signexp_visible_audit,
     _repeat_kv,
     _retro_retrieval_budget_tokens,
     _signexpglobal_forced_indices_and_budget,
@@ -255,6 +256,9 @@ def signexp_gpu_only_fastpath_decode_attn(
     if backend != "flash":
         key_h = _repeat_kv(key_kv, n_rep)
         value_h = _repeat_kv(value_kv, n_rep)
+    audit_key_h = key_h
+    if audit_key_h is None and getattr(full_attn_cache, "visible_audit_recorder", None) is not None:
+        audit_key_h = _repeat_kv(key_kv, n_rep)
 
     bsz = int(query_h.shape[0])
     prompt_lengths = getattr(full_attn_cache, "prompt_length", None)
@@ -293,6 +297,42 @@ def signexp_gpu_only_fastpath_decode_attn(
                 preserve_mode=preserve_mode,
             )
 
+        gen_count = max(0, cur_len - prompt_len)
+        sample_ids = signexpglobal_config.get("sample_ids")
+        sample_id = (
+            sample_ids[bdx]
+            if isinstance(sample_ids, list) and bdx < len(sample_ids)
+            else signexpglobal_config.get("sample_id", 0)
+        )
+        if audit_key_h is not None:
+            score_note = (
+                "weights are exact full softmax over the current kv sequence for the "
+                "SignExpGpuOnlyFastPath shared token set; selector semantics mirror "
+                "SignExpGlobalSink4CompOptimized"
+            )
+            if metadata.get("budget_components") is not None:
+                budget_components = metadata["budget_components"]
+                score_note += (
+                    "; retro_default_budget_match "
+                    f"extra={int(budget_components['extra_unindexed_tokens'])} "
+                    f"retrieval={int(budget_components['retrieval_tokens'])}"
+                )
+            _record_signexp_visible_audit(
+                full_attn_cache=full_attn_cache,
+                query_states=query_h,
+                key_states=audit_key_h[:, :, :cur_len, :],
+                algorithm_scores=signexp_scores[:, :, :, :cur_len],
+                selected_idx=selected_idx,
+                layer_idx=layer_idx,
+                bdx=bdx,
+                sample_id=int(sample_id),
+                step_idx=max(0, gen_count - 1),
+                prompt_len=prompt_len,
+                generated_count=gen_count,
+                forced_indices=metadata["forced_indices"],
+                score_note=score_note,
+            )
+
         visible, selected_prompt, selected_generated = _selected_token_stats(selected_idx, prompt_len)
         selected_meta.append(
             {
@@ -305,6 +345,7 @@ def signexp_gpu_only_fastpath_decode_attn(
                 "generated_tokens": int(selected_generated),
                 "effective_budget": int(metadata["effective_budget"]),
                 "retrieval_tokens": int(metadata["retrieval_tokens"]),
+                "decode_step": int(max(0, gen_count - 1)),
             }
         )
 

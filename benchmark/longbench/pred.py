@@ -380,6 +380,8 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
             c21_selector_halo_width=args.c21_selector_halo_width,
             c21_selector_use_idf=args.c21_selector_use_idf,
             c21_signexp_score_mode=args.c21_signexp_score_mode,
+            signexp_fast_backend=args.signexp_fast_backend,
+            phase2sys1_profile=args.phase2sys1_profile,
             answer_oracle_random_seed=args.answer_oracle_random_seed,
             selfindex_normalize=args.selfindex_normalize,
             selfindex_full_precision_tokens=args.selfindex_full_precision_tokens,
@@ -416,7 +418,9 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, out_path, arg
                     "sample_ids": [sample_id],
                 }
             )
-        if args.signexp_layer_step_log and attn_type.startswith("SignExpGlobal"):
+        if args.signexp_layer_step_log and (
+            attn_type.startswith("SignExpGlobal") or attn_type == "SignExpGpuOnlyFastPath"
+        ):
             signexp_config = attn_config.setdefault(attn_type, {})
             signexp_config.update(
                 {
