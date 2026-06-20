@@ -6,6 +6,16 @@ import torch
 import torch.nn.functional as F
 from flash_attn import flash_attn_with_kvcache
 
+try:
+    import triton
+    import triton.language as tl
+except Exception as exc:  # pragma: no cover - exercised on systems without Triton
+    triton = None
+    tl = None
+    _TRITON_IMPORT_ERROR = repr(exc)
+else:
+    _TRITON_IMPORT_ERROR = None
+
 from .signexpglobal_attn import (
     _build_ansmass_sweep_topk_indices,
     _build_idf_weighted_signexp_scores,
@@ -41,6 +51,284 @@ def _profile_stage(records: dict[str, float], name: str, enabled: bool, device: 
 
 def _device_int_tensor(value: int, device: torch.device | str) -> torch.Tensor:
     return torch.tensor([int(value)], dtype=torch.int32, device=device)
+
+
+if triton is not None:
+
+    @triton.jit
+    def _signexp_score_kernel(
+        query_ptr,
+        key_ptr,
+        out_ptr,
+        num_heads: tl.constexpr,
+        total_tokens,
+        head_dim: tl.constexpr,
+        q_stride_b: tl.constexpr,
+        q_stride_h: tl.constexpr,
+        q_stride_d: tl.constexpr,
+        k_stride_b: tl.constexpr,
+        k_stride_h: tl.constexpr,
+        k_stride_t: tl.constexpr,
+        k_stride_d: tl.constexpr,
+        o_stride_b: tl.constexpr,
+        o_stride_h: tl.constexpr,
+        o_stride_t: tl.constexpr,
+        scale: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_t = tl.program_id(1)
+        bdx = pid_bh // num_heads
+        hdx = pid_bh - bdx * num_heads
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        offs_d = tl.arange(0, BLOCK_D)
+
+        q = tl.load(
+            query_ptr + bdx * q_stride_b + hdx * q_stride_h + offs_d * q_stride_d,
+            mask=offs_d < head_dim,
+            other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            key_ptr
+            + bdx * k_stride_b
+            + hdx * k_stride_h
+            + offs_t[:, None] * k_stride_t
+            + offs_d[None, :] * k_stride_d,
+            mask=(offs_t[:, None] < total_tokens) & (offs_d[None, :] < head_dim),
+            other=0.0,
+        ).to(tl.float32)
+        score = tl.sum(k * q[None, :], axis=1) * scale
+        tl.store(
+            out_ptr + bdx * o_stride_b + hdx * o_stride_h + offs_t * o_stride_t,
+            score,
+            mask=offs_t < total_tokens,
+        )
+
+    @triton.jit
+    def _signexp_gather_concat_kernel(
+        key_ptr,
+        value_ptr,
+        selected_ptr,
+        out_key_ptr,
+        out_value_ptr,
+        num_heads: tl.constexpr,
+        selected_tokens,
+        head_dim: tl.constexpr,
+        n_rep: tl.constexpr,
+        k_stride_b: tl.constexpr,
+        k_stride_h: tl.constexpr,
+        k_stride_t: tl.constexpr,
+        k_stride_d: tl.constexpr,
+        v_stride_b: tl.constexpr,
+        v_stride_h: tl.constexpr,
+        v_stride_t: tl.constexpr,
+        v_stride_d: tl.constexpr,
+        ok_stride_b: tl.constexpr,
+        ok_stride_h: tl.constexpr,
+        ok_stride_t: tl.constexpr,
+        ok_stride_d: tl.constexpr,
+        ov_stride_b: tl.constexpr,
+        ov_stride_h: tl.constexpr,
+        ov_stride_t: tl.constexpr,
+        ov_stride_d: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        bdx = pid_bh // num_heads
+        hdx = pid_bh - bdx * num_heads
+        kv_hdx = hdx // n_rep
+        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        offs_d = tl.arange(0, BLOCK_D)
+        selected = tl.load(selected_ptr + offs_k, mask=offs_k < selected_tokens, other=0)
+
+        mask = (offs_k[:, None] < selected_tokens) & (offs_d[None, :] < head_dim)
+        key_vals = tl.load(
+            key_ptr
+            + bdx * k_stride_b
+            + kv_hdx * k_stride_h
+            + selected[:, None] * k_stride_t
+            + offs_d[None, :] * k_stride_d,
+            mask=mask,
+            other=0.0,
+        )
+        value_vals = tl.load(
+            value_ptr
+            + bdx * v_stride_b
+            + kv_hdx * v_stride_h
+            + selected[:, None] * v_stride_t
+            + offs_d[None, :] * v_stride_d,
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(
+            out_key_ptr
+            + bdx * ok_stride_b
+            + hdx * ok_stride_h
+            + offs_k[:, None] * ok_stride_t
+            + offs_d[None, :] * ok_stride_d,
+            key_vals,
+            mask=mask,
+        )
+        tl.store(
+            out_value_ptr
+            + bdx * ov_stride_b
+            + hdx * ov_stride_h
+            + offs_k[:, None] * ov_stride_t
+            + offs_d[None, :] * ov_stride_d,
+            value_vals,
+            mask=mask,
+        )
+else:
+    _signexp_score_kernel = None
+    _signexp_gather_concat_kernel = None
+
+
+def _require_triton() -> None:
+    if triton is None:
+        raise RuntimeError(f"Triton backend requested but Triton is unavailable: {_TRITON_IMPORT_ERROR}")
+
+
+def signexp_score_triton(query_h: torch.Tensor, signexp_key_h: torch.Tensor) -> torch.Tensor:
+    """Compute SignExp selector scores for q_len=1 with a Triton CUDA kernel."""
+    _require_triton()
+    if not (query_h.is_cuda and signexp_key_h.is_cuda):
+        raise RuntimeError("Triton SignExp score kernel requires CUDA tensors")
+    if query_h.ndim != 4 or signexp_key_h.ndim != 4 or int(query_h.shape[2]) != 1:
+        raise ValueError("Expected query [B,H,1,D] and key [B,H,T,D]")
+    bsz, num_heads, _, head_dim = query_h.shape
+    if int(signexp_key_h.shape[0]) != int(bsz) or int(signexp_key_h.shape[1]) != int(num_heads):
+        raise ValueError("query and key batch/head dimensions must match")
+    if int(signexp_key_h.shape[-1]) != int(head_dim):
+        raise ValueError("query and key head_dim must match")
+    if int(head_dim) > 256:
+        raise ValueError(f"Unsupported head_dim for Triton SignExp score kernel: {head_dim}")
+
+    total_tokens = int(signexp_key_h.shape[2])
+    out = torch.empty(
+        (int(bsz), int(num_heads), 1, total_tokens),
+        dtype=query_h.dtype,
+        device=query_h.device,
+    )
+    block_t = 32
+    block_d = triton.next_power_of_2(int(head_dim))
+    grid = (int(bsz) * int(num_heads), triton.cdiv(total_tokens, block_t))
+    _signexp_score_kernel[grid](
+        query_h,
+        signexp_key_h,
+        out,
+        int(num_heads),
+        total_tokens,
+        int(head_dim),
+        int(query_h.stride(0)),
+        int(query_h.stride(1)),
+        int(query_h.stride(3)),
+        int(signexp_key_h.stride(0)),
+        int(signexp_key_h.stride(1)),
+        int(signexp_key_h.stride(2)),
+        int(signexp_key_h.stride(3)),
+        int(out.stride(0)),
+        int(out.stride(1)),
+        int(out.stride(3)),
+        1.0 / math.sqrt(float(head_dim)),
+        BLOCK_T=block_t,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out
+
+
+def signexp_gather_concat_triton(
+    key_row_kv: torch.Tensor,
+    value_row_kv: torch.Tensor,
+    selected_idx: torch.Tensor,
+    num_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather shared token ids from KV heads into compact per-query-head buffers."""
+    _require_triton()
+    if not (key_row_kv.is_cuda and value_row_kv.is_cuda and selected_idx.is_cuda):
+        raise RuntimeError("Triton SignExp gather kernel requires CUDA tensors")
+    if key_row_kv.ndim != 4 or value_row_kv.ndim != 4:
+        raise ValueError("Expected key/value [B,KVH,T,D]")
+    if key_row_kv.shape != value_row_kv.shape:
+        raise ValueError("key and value tensors must have identical shapes")
+    if selected_idx.ndim != 1:
+        raise ValueError("selected_idx must be a 1-D tensor")
+
+    bsz, num_kv_heads, _total_tokens, head_dim = key_row_kv.shape
+    num_heads = int(num_heads)
+    if num_heads % int(num_kv_heads) != 0:
+        raise ValueError(f"num_heads={num_heads} must be divisible by num_kv_heads={num_kv_heads}")
+    if int(head_dim) > 256:
+        raise ValueError(f"Unsupported head_dim for Triton SignExp gather kernel: {head_dim}")
+
+    selected_idx = selected_idx.contiguous()
+    selected_tokens = int(selected_idx.numel())
+    out_key = torch.empty(
+        (int(bsz), num_heads, selected_tokens, int(head_dim)),
+        dtype=key_row_kv.dtype,
+        device=key_row_kv.device,
+    )
+    out_value = torch.empty_like(out_key)
+    if selected_tokens == 0:
+        return out_key, out_value
+
+    block_k = 16
+    block_d = triton.next_power_of_2(int(head_dim))
+    grid = (int(bsz) * num_heads, triton.cdiv(selected_tokens, block_k))
+    _signexp_gather_concat_kernel[grid](
+        key_row_kv,
+        value_row_kv,
+        selected_idx,
+        out_key,
+        out_value,
+        num_heads,
+        selected_tokens,
+        int(head_dim),
+        num_heads // int(num_kv_heads),
+        int(key_row_kv.stride(0)),
+        int(key_row_kv.stride(1)),
+        int(key_row_kv.stride(2)),
+        int(key_row_kv.stride(3)),
+        int(value_row_kv.stride(0)),
+        int(value_row_kv.stride(1)),
+        int(value_row_kv.stride(2)),
+        int(value_row_kv.stride(3)),
+        int(out_key.stride(0)),
+        int(out_key.stride(1)),
+        int(out_key.stride(2)),
+        int(out_key.stride(3)),
+        int(out_value.stride(0)),
+        int(out_value.stride(1)),
+        int(out_value.stride(2)),
+        int(out_value.stride(3)),
+        BLOCK_K=block_k,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out_key, out_value
+
+
+def warmup_signexp_triton_kernels(
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    head_dim: int = 128,
+) -> None:
+    """Compile the Triton kernels outside timed end-to-end measurements."""
+    _require_triton()
+    if not torch.cuda.is_available():
+        return
+    with torch.inference_mode():
+        q = torch.randn((1, 32, 1, int(head_dim)), device=device, dtype=dtype)
+        sk = torch.randn((1, 32, 256, int(head_dim)), device=device, dtype=dtype)
+        _ = signexp_score_triton(q, sk)
+        key = torch.randn((1, 8, 256, int(head_dim)), device=device, dtype=dtype)
+        value = torch.randn_like(key)
+        selected = torch.arange(128, device=device, dtype=torch.long)
+        _ = signexp_gather_concat_triton(key, value, selected, 32)
+        torch.cuda.synchronize()
 
 
 def _selected_token_stats(selected_idx: torch.Tensor, prompt_len: int) -> tuple[int, int, int]:
@@ -182,6 +470,14 @@ def _compact_attention_torch(
 ) -> torch.Tensor:
     cur_key = key_row_repeated.index_select(2, selected_idx)
     cur_value = value_row_repeated.index_select(2, selected_idx)
+    return _compact_attention_from_buffers(query_row, cur_key, cur_value)
+
+
+def _compact_attention_from_buffers(
+    query_row: torch.Tensor,
+    cur_key: torch.Tensor,
+    cur_value: torch.Tensor,
+) -> torch.Tensor:
     head_dim = int(query_row.shape[-1])
     attn = torch.matmul(query_row, cur_key.transpose(2, 3)) / math.sqrt(head_dim)
     probs = F.softmax(attn, dim=-1, dtype=torch.float32).to(query_row.dtype)
@@ -214,17 +510,22 @@ def signexp_gpu_only_fastpath_decode_attn(
     full_attn_cache,
     signexpglobal_config,
 ):
-    """GPU-only SignExp fast-path prototype.
+    """GPU-only SignExp fast-path.
 
     This keeps the SignExpGlobalSink4CompOptimized selector semantics intact:
     the same forced-token policy, retrieval budget, shared rank-major union,
-    and FP16 high-bit key proxy are used. The implementation is a PyTorch/
-    FlashAttention prototype, not a custom CUDA top-k or gather kernel.
+    and FP16 high-bit key proxy are used. The default Triton backend uses the
+    Triton gather kernel but keeps PyTorch selector scores because the Triton
+    score prototype is rank-sensitive under bf16 and can change top-k ties.
     """
     preserve_mode = str(signexpglobal_config.get("preserve_mode", "retro_sink4_comp_gen"))
     backend = str(signexpglobal_config.get("signexp_fast_backend", "torch")).lower()
+    if backend not in {"torch", "flash", "triton"}:
+        raise ValueError(f"Unsupported SignExpGpuOnlyFastPath backend: {backend}")
     profile_enabled = bool(signexpglobal_config.get("phase2sys1_profile", False))
     method_name = str(signexpglobal_config.get("method_name", "SignExpGpuOnlyFastPath"))
+    use_triton_score = backend == "triton" and bool(signexpglobal_config.get("signexp_triton_score", False))
+    use_triton_gather = backend == "triton"
 
     valid_len = (
         full_attn_cache.valid_length
@@ -253,7 +554,7 @@ def signexp_gpu_only_fastpath_decode_attn(
     signexp_key_h = _repeat_kv(signexp_key_kv, n_rep)
     key_h = None
     value_h = None
-    if backend != "flash":
+    if backend == "torch":
         key_h = _repeat_kv(key_kv, n_rep)
         value_h = _repeat_kv(value_kv, n_rep)
     audit_key_h = key_h
@@ -272,7 +573,10 @@ def signexp_gpu_only_fastpath_decode_attn(
     stage_totals: dict[str, float] = {}
     head_dim = int(query_h.shape[-1])
     with _profile_stage(stage_totals, "selector_score_ms", profile_enabled, query_h.device):
-        signexp_scores = torch.matmul(query_h, signexp_key_h.transpose(2, 3)) / math.sqrt(head_dim)
+        if use_triton_score:
+            signexp_scores = signexp_score_triton(query_h, signexp_key_h)
+        else:
+            signexp_scores = torch.matmul(query_h, signexp_key_h.transpose(2, 3)) / math.sqrt(head_dim)
 
     output_rows = []
     selected_meta = []
@@ -349,10 +653,21 @@ def signexp_gpu_only_fastpath_decode_attn(
             }
         )
 
+        cur_key_compact = None
+        cur_value_compact = None
         with _profile_stage(stage_totals, "gather_concat_ms", profile_enabled, query_h.device):
             if backend == "flash":
                 cur_key_kv = key_kv[bdx : bdx + 1, :, :cur_len, :]
                 cur_value_kv = value_kv[bdx : bdx + 1, :, :cur_len, :]
+            elif use_triton_gather:
+                cur_key_kv = key_kv[bdx : bdx + 1, :, :cur_len, :]
+                cur_value_kv = value_kv[bdx : bdx + 1, :, :cur_len, :]
+                cur_key_compact, cur_value_compact = signexp_gather_concat_triton(
+                    cur_key_kv,
+                    cur_value_kv,
+                    selected_idx,
+                    num_heads,
+                )
             else:
                 cur_key_h = key_h[bdx : bdx + 1, :, :cur_len, :]
                 cur_value_h = value_h[bdx : bdx + 1, :, :cur_len, :]
@@ -361,6 +676,10 @@ def signexp_gpu_only_fastpath_decode_attn(
             if backend == "flash":
                 output_rows.append(
                     _compact_attention_flash(cur_query, cur_key_kv, cur_value_kv, selected_idx)
+                )
+            elif use_triton_gather:
+                output_rows.append(
+                    _compact_attention_from_buffers(cur_query, cur_key_compact, cur_value_compact)
                 )
             else:
                 output_rows.append(
@@ -377,6 +696,10 @@ def signexp_gpu_only_fastpath_decode_attn(
                 {
                     "method": method_name,
                     "backend": backend,
+                    "score_backend": "triton" if use_triton_score else "torch_matmul",
+                    "topk_backend": "torch_topk_union",
+                    "gather_backend": "triton" if use_triton_gather else ("torch_index_select" if backend == "torch" else "torch_index_select_before_flash"),
+                    "attention_backend": "torch_matmul_softmax" if backend != "flash" else "flash_attn_with_kvcache",
                     **meta,
                     **stage_totals,
                 }

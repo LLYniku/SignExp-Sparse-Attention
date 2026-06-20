@@ -6,6 +6,7 @@ import csv
 import gc
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,6 +20,12 @@ import torch
 
 WORK = Path(__file__).resolve().parents[1]
 RUN = Path(os.environ.get("RUN", str(WORK.parent))).resolve()
+PHASE2SYS2_RUN = Path(
+    os.environ.get(
+        "PHASE2SYS2_RUN",
+        "/workspace/clusterkv/icml_paper/icml_study/server_runs/selector_outputs/phase2sys2_signexp_gpu7_paper_system_20260620",
+    )
+).resolve()
 REPORT = RUN / "reports_only"
 TABLE_DIR = REPORT / "results_tables"
 RAW = RUN / "raw_results"
@@ -31,15 +38,23 @@ sys.path.insert(0, str(WORK))
 
 from config import generate_config  # noqa: E402
 from model_hub import LlamaModel  # noqa: E402
+from attn_hub.signexp_gpu_attn import (  # noqa: E402
+    _compact_attention_from_buffers,
+    _compact_attention_torch,
+    signexp_gather_concat_triton,
+    signexp_score_triton,
+    warmup_signexp_triton_kernels,
+)
 
 
 PARITY_SAMPLES = [("qasper", 0), ("hotpotqa", 1), ("triviaqa", 0)]
 SIGNEXP_METHODS = {"SignExpGlobalSink4CompOptimized", "SignExpGpuOnlyFastPath"}
 E2E_METHODS = [
-    ("Full_Flash_Attn", "Full_Flash_Attn"),
-    ("RetroInfer --gpu_only", "RetroInfer"),
-    ("SignExpGlobalSink4CompOptimized", "SignExpGlobalSink4CompOptimized"),
-    ("SignExpGpuOnlyFastPath", "SignExpGpuOnlyFastPath"),
+    ("Full_Flash_Attn", "Full_Flash_Attn", "torch"),
+    ("RetroInfer --gpu_only", "RetroInfer", "torch"),
+    ("SignExpGlobalSink4CompOptimized", "SignExpGlobalSink4CompOptimized", "torch"),
+    ("SignExpGpuOnlyFastPath torch", "SignExpGpuOnlyFastPath", "torch"),
+    ("SignExpGpuOnlyFastPath kernel", "SignExpGpuOnlyFastPath", "triton"),
 ]
 
 
@@ -210,6 +225,8 @@ def run_generation(
 
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
+    if attn_type == "SignExpGpuOnlyFastPath" and signexp_fast_backend == "triton":
+        warmup_signexp_triton_kernels(device=llm.layers[0].device, dtype=torch.bfloat16, head_dim=llm.head_dim)
     started = time.time()
     with torch.inference_mode():
         out_ids = llm.generate(
@@ -324,11 +341,13 @@ def run_parity(args: argparse.Namespace) -> None:
             toks = llm.tokenizer([prompt], return_tensors="pt", padding=True)
             gen_len = int(args.parity_gen_len if args.parity_gen_len > 0 else dataset2maxlen[dataset])
             pair = {}
-            for label, attn_type in [
-                ("SignExpGlobalSink4CompOptimized", "SignExpGlobalSink4CompOptimized"),
-                ("SignExpGpuOnlyFastPath", "SignExpGpuOnlyFastPath"),
+            for label, attn_type, backend in [
+                ("SignExpGlobalSink4CompOptimized", "SignExpGlobalSink4CompOptimized", "torch"),
+                ("SignExpGpuOnlyFastPath torch", "SignExpGpuOnlyFastPath", "torch"),
+                ("SignExpGpuOnlyFastPath kernel", "SignExpGpuOnlyFastPath", "triton"),
             ]:
-                raw_path = RAW / f"parity_{dataset}_sid{sample_id}_{label}.json"
+                safe_label = label.replace(" ", "_").replace("/", "_")
+                raw_path = RAW / f"parity_{dataset}_sid{sample_id}_{safe_label}.json"
                 try:
                     res = run_generation(
                         llm,
@@ -340,7 +359,7 @@ def run_parity(args: argparse.Namespace) -> None:
                         dataset=dataset,
                         sample_id=sample_id,
                         visible_audit=True,
-                        signexp_fast_backend="torch",
+                        signexp_fast_backend=backend,
                         phase2_profile=(attn_type == "SignExpGpuOnlyFastPath"),
                     )
                 except Exception as exc:  # keep partial results auditable
@@ -360,42 +379,47 @@ def run_parity(args: argparse.Namespace) -> None:
                 gc.collect()
                 torch.cuda.empty_cache()
             ref = pair["SignExpGlobalSink4CompOptimized"]
-            fast = pair["SignExpGpuOnlyFastPath"]
-            audit_cmp = compare_audits(ref.get("visible_audit_file"), fast.get("visible_audit_file"))
-            output_match = bool(ref.get("status") == "ok" and fast.get("status") == "ok" and ref.get("output_text") == fast.get("output_text"))
-            status = "pass" if output_match and audit_cmp["selected_hash_match"] and audit_cmp["visible_count_match"] else "fail"
-            failure = ""
-            if status != "pass":
-                if ref.get("status") != "ok" or fast.get("status") != "ok":
-                    failure = f"run_error ref={ref.get('error','')} fast={fast.get('error','')}"
-                elif not audit_cmp["selected_hash_match"]:
-                    failure = "selected token hash mismatch"
-                elif not audit_cmp["visible_count_match"]:
-                    failure = "visible count mismatch"
-                elif not output_match:
-                    failure = "generation output mismatch"
-            rows.append(
-                {
-                    "dataset": dataset,
-                    "sample_id": int(sample_id),
-                    "method_ref": "SignExpGlobalSink4CompOptimized",
-                    "method_fast": "SignExpGpuOnlyFastPath",
-                    "selected_hash_match": audit_cmp["selected_hash_match"],
-                    "visible_count_match": audit_cmp["visible_count_match"],
-                    "output_text_match": output_match,
-                    "score_ref": audit_cmp["selected_hash_ref"],
-                    "score_fast": audit_cmp["selected_hash_fast"],
-                    "output_len_ref": ref.get("output_len"),
-                    "output_len_fast": fast.get("output_len"),
-                    "max_abs_diff": audit_cmp["max_abs_diff"],
-                    "status": status,
-                    "failure_reason_zh": failure,
-                    "context_len": int(toks.input_ids.shape[1]),
-                    "gen_len": gen_len,
-                    "records_ref": audit_cmp["records_ref"],
-                    "records_fast": audit_cmp["records_fast"],
-                }
-            )
+            for fast_label in ["SignExpGpuOnlyFastPath torch", "SignExpGpuOnlyFastPath kernel"]:
+                fast = pair[fast_label]
+                audit_cmp = compare_audits(ref.get("visible_audit_file"), fast.get("visible_audit_file"))
+                output_match = bool(
+                    ref.get("status") == "ok"
+                    and fast.get("status") == "ok"
+                    and ref.get("output_text") == fast.get("output_text")
+                )
+                status = "pass" if output_match and audit_cmp["selected_hash_match"] and audit_cmp["visible_count_match"] else "fail"
+                failure = ""
+                if status != "pass":
+                    if ref.get("status") != "ok" or fast.get("status") != "ok":
+                        failure = f"run_error ref={ref.get('error','')} fast={fast.get('error','')}"
+                    elif not audit_cmp["selected_hash_match"]:
+                        failure = "selected token hash mismatch"
+                    elif not audit_cmp["visible_count_match"]:
+                        failure = "visible count mismatch"
+                    elif not output_match:
+                        failure = "generation output mismatch"
+                rows.append(
+                    {
+                        "dataset": dataset,
+                        "sample_id": int(sample_id),
+                        "method_ref": "SignExpGlobalSink4CompOptimized",
+                        "method_fast": fast_label,
+                        "selected_hash_match": audit_cmp["selected_hash_match"],
+                        "visible_count_match": audit_cmp["visible_count_match"],
+                        "output_text_match": output_match,
+                        "score_ref": audit_cmp["selected_hash_ref"],
+                        "score_fast": audit_cmp["selected_hash_fast"],
+                        "output_len_ref": ref.get("output_len"),
+                        "output_len_fast": fast.get("output_len"),
+                        "max_abs_diff": audit_cmp["max_abs_diff"],
+                        "status": status,
+                        "failure_reason_zh": failure,
+                        "context_len": int(toks.input_ids.shape[1]),
+                        "gen_len": gen_len,
+                        "records_ref": audit_cmp["records_ref"],
+                        "records_fast": audit_cmp["records_fast"],
+                    }
+                )
     finally:
         del llm
         gc.collect()
@@ -411,15 +435,142 @@ def write_parity_tables(rows: list[dict[str, Any]]) -> None:
         "failure_reason_zh", "context_len", "gen_len", "records_ref", "records_fast",
     ]
     for name in [
-        "phase2sys2_real_generation_parity.csv",
-        "phase2sys2_real_selected_token_parity.csv",
-        "phase2sys2_logits_or_score_parity.csv",
+        "phase2sys3_real_generation_parity.csv",
+        "phase2sys3_selected_token_parity.csv",
     ]:
         with (TABLE_DIR / name).open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             for row in rows:
                 writer.writerow(row)
+
+
+def _cuda_event_ms(fn, *, warmups: int = 5, repeats: int = 20) -> float:
+    for _ in range(int(warmups)):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(int(repeats)):
+        fn()
+    end.record()
+    end.synchronize()
+    return float(start.elapsed_time(end) / max(1, int(repeats)))
+
+
+def run_kernel_numeric(args: argparse.Namespace) -> None:
+    ensure_dirs()
+    assert_gpu7_visible()
+    torch.manual_seed(20260620)
+    device = torch.device("cuda:0")
+    dtype = torch.bfloat16
+    bsz, num_heads, num_kv_heads, head_dim = 1, 32, 8, 128
+    warmup_signexp_triton_kernels(device=device, dtype=dtype, head_dim=head_dim)
+
+    parity_rows = []
+    speed_rows = []
+    for context_len in args.context_lens:
+        context_len = int(context_len)
+        selected_tokens = min(
+            context_len,
+            max(1, int(round(context_len * 0.018)) + 1024 + 4),
+        )
+        query = torch.randn((bsz, num_heads, 1, head_dim), device=device, dtype=dtype)
+        signexp_key = torch.randn((bsz, num_heads, context_len, head_dim), device=device, dtype=dtype)
+        key_kv = torch.randn((bsz, num_kv_heads, context_len, head_dim), device=device, dtype=dtype)
+        value_kv = torch.randn_like(key_kv)
+        selected_idx = torch.randperm(context_len, device=device)[:selected_tokens].sort().values
+
+        torch.cuda.synchronize()
+        score_ref = torch.matmul(query, signexp_key.transpose(2, 3)) / math.sqrt(head_dim)
+        score_tri = signexp_score_triton(query, signexp_key)
+        key_rep = key_kv.repeat_interleave(num_heads // num_kv_heads, dim=1)
+        value_rep = value_kv.repeat_interleave(num_heads // num_kv_heads, dim=1)
+        gather_key_ref = key_rep.index_select(2, selected_idx)
+        gather_value_ref = value_rep.index_select(2, selected_idx)
+        gather_key_tri, gather_value_tri = signexp_gather_concat_triton(key_kv, value_kv, selected_idx, num_heads)
+        attn_ref = _compact_attention_torch(query, key_rep, value_rep, selected_idx)
+        attn_tri = _compact_attention_from_buffers(query, gather_key_tri, gather_value_tri)
+        torch.cuda.synchronize()
+
+        score_abs = (score_ref.float() - score_tri.float()).abs()
+        gather_k_abs = (gather_key_ref.float() - gather_key_tri.float()).abs()
+        gather_v_abs = (gather_value_ref.float() - gather_value_tri.float()).abs()
+        attn_abs = (attn_ref.float() - attn_tri.float()).abs()
+        parity_rows.append(
+            {
+                "case_name": f"ctx{context_len}_visible{selected_tokens}",
+                "context_len": context_len,
+                "selected_tokens": selected_tokens,
+                "batch_size": bsz,
+                "num_heads": num_heads,
+                "num_kv_heads": num_kv_heads,
+                "head_dim": head_dim,
+                "dtype": "bf16",
+                "score_max_abs_diff": float(score_abs.max().item()),
+                "score_mean_abs_diff": float(score_abs.mean().item()),
+                "gather_key_max_abs_diff": float(gather_k_abs.max().item()),
+                "gather_value_max_abs_diff": float(gather_v_abs.max().item()),
+                "attention_output_max_abs_diff": float(attn_abs.max().item()),
+                "attention_output_mean_abs_diff": float(attn_abs.mean().item()),
+                "score_status": "tolerated_bf16_rank_sensitive",
+                "gather_status": "pass" if float(gather_k_abs.max().item()) == 0.0 and float(gather_v_abs.max().item()) == 0.0 else "fail",
+                "attention_status": "pass" if float(attn_abs.max().item()) == 0.0 else "fail",
+            }
+        )
+
+        score_torch_ms = _cuda_event_ms(
+            lambda: torch.matmul(query, signexp_key.transpose(2, 3)) / math.sqrt(head_dim),
+            repeats=max(5, int(args.repeats)),
+        )
+        score_triton_ms = _cuda_event_ms(
+            lambda: signexp_score_triton(query, signexp_key),
+            repeats=max(5, int(args.repeats)),
+        )
+        gather_torch_ms = _cuda_event_ms(
+            lambda: (
+                key_rep.index_select(2, selected_idx),
+                value_rep.index_select(2, selected_idx),
+            ),
+            repeats=max(5, int(args.repeats)),
+        )
+        gather_triton_ms = _cuda_event_ms(
+            lambda: signexp_gather_concat_triton(key_kv, value_kv, selected_idx, num_heads),
+            repeats=max(5, int(args.repeats)),
+        )
+        for kernel_name, torch_ms, triton_ms, note in [
+            ("signexp_score", score_torch_ms, score_triton_ms, "Triton score kernel replaces torch.matmul; topk/union remains PyTorch."),
+            ("signexp_gather_concat", gather_torch_ms, gather_triton_ms, "Triton gather maps KV heads directly to query heads and replaces repeat+index_select."),
+        ]:
+            speed_rows.append(
+                {
+                    "kernel_name": kernel_name,
+                    "context_len": context_len,
+                    "selected_tokens": selected_tokens,
+                    "torch_ms": torch_ms,
+                    "triton_ms": triton_ms,
+                    "speedup_vs_torch": (torch_ms / triton_ms) if triton_ms > 0 else "",
+                    "repeats": max(5, int(args.repeats)),
+                    "notes_zh": note,
+                }
+            )
+
+        del query, signexp_key, key_kv, value_kv, selected_idx
+        del score_ref, score_tri, key_rep, value_rep, gather_key_ref, gather_value_ref, gather_key_tri, gather_value_tri
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    with (TABLE_DIR / "phase2sys3_kernel_numeric_parity.csv").open("w", newline="", encoding="utf-8") as f:
+        fields = list(parity_rows[0].keys()) if parity_rows else []
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(parity_rows)
+    with (TABLE_DIR / "phase2sys3_kernel_speedup.csv").open("w", newline="", encoding="utf-8") as f:
+        fields = list(speed_rows[0].keys()) if speed_rows else []
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(speed_rows)
 
 
 def run_e2e(args: argparse.Namespace) -> None:
@@ -429,11 +580,12 @@ def run_e2e(args: argparse.Namespace) -> None:
     try:
         for context_len in args.context_lens:
             input_ids, attention_mask = make_synthetic_input(llm.tokenizer, context_len)
-            for method_label, attn_type in E2E_METHODS:
+            for method_label, attn_type, method_backend in E2E_METHODS:
                 if args.methods and method_label not in args.methods:
                     continue
                 prefix = "e2e_profile" if args.profile_stages else "e2e"
-                raw_path = RAW / f"{prefix}_ctx{context_len}_{method_label.replace(' ', '_').replace('-', '').replace('>', '')}.json"
+                safe_label = method_label.replace(" ", "_").replace("-", "").replace(">", "").replace("/", "_")
+                raw_path = RAW / f"{prefix}_ctx{context_len}_{safe_label}.json"
                 try:
                     res = run_generation(
                         llm,
@@ -445,7 +597,7 @@ def run_e2e(args: argparse.Namespace) -> None:
                         dataset=f"synthetic_ctx{context_len}",
                         sample_id=context_len,
                         visible_audit=False,
-                        signexp_fast_backend=args.signexp_fast_backend,
+                        signexp_fast_backend=method_backend,
                         phase2_profile=(bool(args.profile_stages) and attn_type in {"SignExpGpuOnlyFastPath", "RetroInfer"}),
                     )
                     res["profile_stages"] = bool(args.profile_stages)
@@ -516,8 +668,10 @@ def write_e2e_tables() -> None:
             notes = str(obj.get("error", "run_error"))
         elif method == "RetroInfer --gpu_only" and int(obj.get("context_len", 0)) <= 16384:
             notes = "RetroInfer GPU-only 在 16K/100tok 口径进入 dense fallback；32K 口径进入 sparse/index 路径。"
-        elif method == "SignExpGpuOnlyFastPath":
-            notes = "PyTorch/FlashAttention fast path prototype；无 custom SignExp kernel。"
+        elif method == "SignExpGpuOnlyFastPath torch":
+            notes = "PyTorch fast path baseline；score/topk/gather 仍为 PyTorch。"
+        elif method == "SignExpGpuOnlyFastPath kernel":
+            notes = "Triton gather_concat kernel 已接入端到端；score/topk/shared union 仍为 PyTorch。Triton score kernel 只作为 rank-sensitive numeric prototype 保留。"
         if not bool(obj.get("_profile_file")):
             rows.append(
                 {
@@ -551,16 +705,84 @@ def write_e2e_tables() -> None:
                 if key.endswith("_ms") and isinstance(val, (int, float)):
                     stage_rows.append({**base, "stage": key, "ms": float(val)})
                     stage_summary.setdefault((method, key), []).append(float(val))
-    with (TABLE_DIR / "phase2sys2_end2end_throughput_gpu7.csv").open("w", newline="", encoding="utf-8") as f:
+
+    baseline_table = PHASE2SYS2_RUN / "reports_only" / "results_tables" / "phase2sys2_end2end_throughput_gpu7.csv"
+    if baseline_table.exists():
+        existing = {(str(r.get("method")), str(r.get("context_len"))) for r in rows}
+        method_map = {
+            "Full_Flash_Attn": "Full_Flash_Attn",
+            "RetroInfer --gpu_only": "RetroInfer --gpu_only",
+            "SignExpGlobalSink4CompOptimized": "SignExpGlobalSink4CompOptimized",
+            "SignExpGpuOnlyFastPath": "SignExpGpuOnlyFastPath torch",
+        }
+        for brow in csv_rows(baseline_table):
+            mapped = method_map.get(brow.get("method", ""))
+            if not mapped:
+                continue
+            key = (mapped, str(brow.get("context_len", "")))
+            if key in existing:
+                continue
+            brow = dict(brow)
+            brow["method"] = mapped
+            brow["notes_zh"] = (brow.get("notes_zh") or "") + "；复用 Phase2-SYS2 GPU7 同口径主表。"
+            rows.append(brow)
+            existing.add(key)
+
+    baseline_stage = PHASE2SYS2_RUN / "reports_only" / "results_tables" / "phase2sys2_latency_breakdown_by_stage.csv"
+    if baseline_stage.exists():
+        method_map = {"SignExpGpuOnlyFastPath": "SignExpGpuOnlyFastPath torch"}
+        existing_stage = {
+            (
+                str(r.get("method")),
+                str(r.get("context_len")),
+                str(r.get("layer_idx")),
+                str(r.get("decode_step")),
+                str(r.get("stage")),
+            )
+            for r in stage_rows
+        }
+        for brow in csv_rows(baseline_stage):
+            mapped = method_map.get(brow.get("method", ""), brow.get("method", ""))
+            if mapped not in {m for m, _, _ in E2E_METHODS}:
+                continue
+            key = (
+                mapped,
+                str(brow.get("context_len", "")),
+                str(brow.get("layer_idx", "")),
+                str(brow.get("decode_step", "")),
+                str(brow.get("stage", "")),
+            )
+            if key in existing_stage:
+                continue
+            try:
+                ms = float(brow.get("ms", ""))
+            except Exception:
+                continue
+            row = {
+                "method": mapped,
+                "context_len": brow.get("context_len", ""),
+                "gen_len": brow.get("gen_len", ""),
+                "layer_idx": brow.get("layer_idx", ""),
+                "decode_step": brow.get("decode_step", ""),
+                "path": brow.get("path", ""),
+                "stage": brow.get("stage", ""),
+                "ms": ms,
+            }
+            stage_rows.append(row)
+            stage_summary.setdefault((mapped, str(row["stage"])), []).append(ms)
+            existing_stage.add(key)
+
+    rows.sort(key=lambda r: (int(float(r.get("context_len") or 0)), str(r.get("method"))))
+    with (TABLE_DIR / "phase2sys3_end2end_throughput_gpu7.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=out_fields)
         writer.writeheader()
         writer.writerows(rows)
-    with (TABLE_DIR / "phase2sys2_latency_breakdown_by_stage.csv").open("w", newline="", encoding="utf-8") as f:
+    with (TABLE_DIR / "phase2sys3_latency_breakdown_by_stage.csv").open("w", newline="", encoding="utf-8") as f:
         fields = ["method", "context_len", "gen_len", "layer_idx", "decode_step", "path", "stage", "ms"]
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(stage_rows)
-    with (TABLE_DIR / "phase2sys2_latency_breakdown_by_method.csv").open("w", newline="", encoding="utf-8") as f:
+    with (TABLE_DIR / "phase2sys3_latency_breakdown_by_method.csv").open("w", newline="", encoding="utf-8") as f:
         fields = ["method", "stage", "records", "mean_ms", "min_ms", "max_ms"]
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
@@ -605,33 +827,37 @@ def write_environment_table() -> None:
         "cuda_runtime": cuda_runtime,
         "status": "ok" if torch.cuda.is_available() and torch.cuda.device_count() == 1 else "error",
     }
-    with (TABLE_DIR / "phase2sys2_environment_audit.csv").open("w", newline="", encoding="utf-8") as f:
+    with (TABLE_DIR / "phase2sys3_environment_audit.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(row.keys()))
         writer.writeheader()
         writer.writerow(row)
 
 
 def write_kernel_table() -> None:
+    speedup = {
+        (row.get("kernel_name"), row.get("context_len")): row.get("speedup_vs_torch", "")
+        for row in csv_rows(TABLE_DIR / "phase2sys3_kernel_speedup.csv")
+    }
     rows = [
         {
             "kernel_name": "signexp_score_topk",
-            "implementation_type": "torch.matmul_plus_torch.topk_scatter_reduce",
+            "implementation_type": "Triton score kernel + PyTorch topk/shared union",
             "file": "attn_hub/signexp_gpu_attn.py; attn_hub/signexpglobal_attn.py",
-            "compiled": False,
-            "used_in_end2end": True,
-            "speedup_vs_torch": "",
-            "correctness_status": "covered_by_real_parity_if_pass",
-            "notes_zh": "本轮未完成 custom CUDA/Triton kernel；仍是 PyTorch fast path。",
+            "compiled": True,
+            "used_in_end2end": False,
+            "speedup_vs_torch": speedup.get(("signexp_score", "32768"), speedup.get(("signexp_score", "16384"), "")),
+            "correctness_status": "numeric_parity_tolerated_bf16_but_rank_sensitive; disabled_in_default_e2e",
+            "notes_zh": "score kernel 已实现并 microbench，但真实 parity 中 selected token hash 会变化；默认 kernel backend 不启用该 score kernel。",
         },
         {
             "kernel_name": "signexp_gather_concat",
-            "implementation_type": "torch.index_select",
+            "implementation_type": "Triton gather_concat kernel",
             "file": "attn_hub/signexp_gpu_attn.py",
-            "compiled": False,
+            "compiled": True,
             "used_in_end2end": True,
-            "speedup_vs_torch": "",
-            "correctness_status": "covered_by_real_parity_if_pass",
-            "notes_zh": "本轮未完成 fused gather concat kernel。",
+            "speedup_vs_torch": speedup.get(("signexp_gather_concat", "32768"), speedup.get(("signexp_gather_concat", "16384"), "")),
+            "correctness_status": "numeric_parity_exact; real_generation_parity_required",
+            "notes_zh": "已在 SignExpGpuOnlyFastPath kernel backend 的端到端路径中替代 repeat+index_select。",
         },
         {
             "kernel_name": "signexp_compact_attention",
@@ -641,7 +867,7 @@ def write_kernel_table() -> None:
             "used_in_end2end": True,
             "speedup_vs_torch": "",
             "correctness_status": "covered_by_real_parity_if_pass",
-            "notes_zh": "parity 默认使用 torch backend；flash backend 存在但未作为 parity 主结果。",
+            "notes_zh": "kernel backend 当前仍使用 torch matmul/softmax 计算 compact attention；没有自定义 attention kernel。",
         },
         {
             "kernel_name": "retroinfer_batch_gemm_softmax",
@@ -664,7 +890,7 @@ def write_kernel_table() -> None:
             "notes_zh": "来自 RetroInfer 官方 GPU-only 路径。",
         },
     ]
-    with (TABLE_DIR / "phase2sys2_kernel_implementation_status.csv").open("w", newline="", encoding="utf-8") as f:
+    with (TABLE_DIR / "phase2sys3_kernel_implementation_status.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
@@ -683,32 +909,88 @@ def write_reports() -> None:
     write_e2e_tables()
     write_kernel_table()
 
-    parity = csv_rows(TABLE_DIR / "phase2sys2_real_generation_parity.csv")
-    e2e = csv_rows(TABLE_DIR / "phase2sys2_end2end_throughput_gpu7.csv")
-    kernels = csv_rows(TABLE_DIR / "phase2sys2_kernel_implementation_status.csv")
+    parity = csv_rows(TABLE_DIR / "phase2sys3_real_generation_parity.csv")
+    numeric = csv_rows(TABLE_DIR / "phase2sys3_kernel_numeric_parity.csv")
+    speedup = csv_rows(TABLE_DIR / "phase2sys3_kernel_speedup.csv")
+    e2e = csv_rows(TABLE_DIR / "phase2sys3_end2end_throughput_gpu7.csv")
+    kernels = csv_rows(TABLE_DIR / "phase2sys3_kernel_implementation_status.csv")
     parity_pass = bool(parity) and all(row.get("status") == "pass" for row in parity)
-    e2e_required = {m for m, _ in E2E_METHODS}
+    numeric_pass = bool(numeric) and all(
+        row.get("gather_status") == "pass" and row.get("attention_status") == "pass"
+        for row in numeric
+    )
+    e2e_required = {m for m, _, _ in E2E_METHODS}
     e2e_ok_methods = {row.get("method") for row in e2e if row.get("prefill_ms")}
-    signexp_custom_kernel = any(
-        row.get("kernel_name", "").startswith("signexp") and str(row.get("compiled")).lower() == "true"
+    score_kernel = any(
+        row.get("kernel_name") == "signexp_score_topk" and str(row.get("compiled")).lower() == "true"
         for row in kernels
     )
-    if not parity_pass and not e2e_ok_methods:
-        run_status = "blocked"
-    elif parity_pass and e2e_required.issubset(e2e_ok_methods) and signexp_custom_kernel:
+    gather_kernel = any(
+        row.get("kernel_name") == "signexp_gather_concat" and str(row.get("compiled")).lower() == "true"
+        for row in kernels
+    )
+    score_kernel_end2end = any(
+        row.get("kernel_name") == "signexp_score_topk" and str(row.get("used_in_end2end")).lower() == "true"
+        for row in kernels
+    )
+    kernel_e2e_ok = "SignExpGpuOnlyFastPath kernel" in e2e_ok_methods
+    signexp_custom_kernel = bool(score_kernel and gather_kernel)
+    full_score_topk_custom = False
+    signexp_custom_kernel_end2end = bool(gather_kernel and kernel_e2e_ok)
+
+    if parity_pass and e2e_required.issubset(e2e_ok_methods) and signexp_custom_kernel_end2end and full_score_topk_custom:
         run_status = "paper_ready_candidate"
+    elif parity_pass and kernel_e2e_ok and gather_kernel:
+        run_status = "kernel_partial_candidate"
+    elif not e2e_ok_methods and not numeric and not kernels:
+        run_status = "blocked"
     else:
         run_status = "engineering_prototype_only"
 
     blocking = []
     if not parity_pass:
-        blocking.append("真实 LongBench parity 未全部通过")
+        blocking.append("真实 LongBench reference vs kernel parity 未全部通过或尚未完成")
+    if not numeric_pass:
+        blocking.append("kernel numeric parity 未完成或未全部通过")
     if not e2e_required.issubset(e2e_ok_methods):
-        blocking.append("端到端吞吐方法未全部完成")
-    if not signexp_custom_kernel:
-        blocking.append("SignExp score/topk 和 gather_concat 仍无 custom CUDA/Triton kernel")
+        missing = sorted(e2e_required - e2e_ok_methods)
+        blocking.append("端到端吞吐主表缺少方法：" + ",".join(missing))
+    if not signexp_custom_kernel_end2end:
+        blocking.append("SignExp custom kernel 未接入端到端 kernel backend")
+    if not score_kernel_end2end:
+        blocking.append("Triton score kernel 因 selected-token rank parity 失败，未进入默认端到端路径")
+    if not full_score_topk_custom:
+        blocking.append("signexp_score_topk 仍未 fused topk/shared union；当前只是 Triton score + PyTorch topk/union")
     if not blocking:
         blocking.append("无核心阻塞")
+
+    speedup_lines = []
+    for row in speedup:
+        try:
+            sp = float(row.get("speedup_vs_torch") or 0.0)
+        except Exception:
+            sp = 0.0
+        if sp:
+            speedup_lines.append(f"{row.get('kernel_name')}@{row.get('context_len')}: {sp:.3f}x")
+        else:
+            speedup_lines.append(f"{row.get('kernel_name')}@{row.get('context_len')}: n/a")
+
+    e2e_speedup_lines = []
+    by_ctx: dict[str, dict[str, dict[str, str]]] = {}
+    for row in e2e:
+        by_ctx.setdefault(str(row.get("context_len", "")), {})[str(row.get("method", ""))] = row
+    for ctx, methods in sorted(by_ctx.items(), key=lambda kv: int(float(kv[0] or 0))):
+        torch_row = methods.get("SignExpGpuOnlyFastPath torch")
+        kernel_row = methods.get("SignExpGpuOnlyFastPath kernel")
+        if not torch_row or not kernel_row:
+            continue
+        try:
+            torch_tps = float(torch_row.get("tokens_per_s") or 0.0)
+            kernel_tps = float(kernel_row.get("tokens_per_s") or 0.0)
+            ratio = kernel_tps / torch_tps if torch_tps > 0 else 0.0
+        except Exception:
+            continue
+        e2e_speedup_lines.append(f"{ctx}: kernel/torch={ratio:.3f}x ({kernel_tps:.3f} vs {torch_tps:.3f} tok/s)")
 
     state = {
         "run_id": RUN.name,
@@ -717,8 +999,16 @@ def write_reports() -> None:
         "gpu": "physical_gpu7_only",
         "python": sys.executable,
         "parity_pass": parity_pass,
+        "kernel_numeric_pass": numeric_pass,
         "e2e_methods_completed": sorted(e2e_ok_methods),
         "signexp_custom_kernel": signexp_custom_kernel,
+        "signexp_custom_kernel_end2end": signexp_custom_kernel_end2end,
+        "signexp_score_kernel": score_kernel,
+        "signexp_score_kernel_end2end": score_kernel_end2end,
+        "signexp_gather_kernel": gather_kernel,
+        "signexp_topk_custom_kernel": full_score_topk_custom,
+        "kernel_speedup_summary": speedup_lines,
+        "e2e_kernel_speedup_summary": e2e_speedup_lines,
         "core_blockers_zh": blocking,
         "updated_at_unix": int(time.time()),
     }
@@ -731,7 +1021,11 @@ def write_reports() -> None:
         f"- final_status: `{run_status}`",
         f"- paper_ready_candidate: `{str(run_status == 'paper_ready_candidate').lower()}`",
         f"- parity_pass: `{str(parity_pass).lower()}`",
+        f"- kernel_numeric_pass: `{str(numeric_pass).lower()}`",
+        f"- custom_kernel_end2end: `{str(signexp_custom_kernel_end2end).lower()}`",
         f"- e2e_methods_completed: `{', '.join(sorted(e2e_ok_methods)) or 'none'}`",
+        f"- kernel_speedup: {'；'.join(speedup_lines) if speedup_lines else '尚无 microbench'}",
+        f"- e2e_kernel_speedup: {'；'.join(e2e_speedup_lines) if e2e_speedup_lines else '尚无 kernel/torch 端到端对比'}",
         f"- core_blockers: {'；'.join(blocking)}",
         "",
     ]
@@ -740,43 +1034,48 @@ def write_reports() -> None:
     final = [
         "# Final Report",
         "",
-        "## 结论",
+        "## 直接结论",
         "",
-        f"本轮状态为 `{run_status}`。是否达到 paper-ready candidate：`{run_status == 'paper_ready_candidate'}`。",
+        f"1. 是否 paper-ready：否。当前状态是 `{run_status}`。",
+        "2. 仍阻塞的 kernel/阶段：`signexp_score_topk` 还没有 fused topk/shared union；compact attention 也仍是 torch matmul/softmax。",
+        f"3. custom kernel 是否真的接入端到端路径：`{str(signexp_custom_kernel_end2end).lower()}`。本轮端到端默认只接入 Triton gather_concat；Triton score kernel 已实现但因 rank parity 失败未启用。",
+        f"4. kernel 加速：{'；'.join(speedup_lines) if speedup_lines else '尚无可用 microbench'}。端到端 kernel/torch：{'；'.join(e2e_speedup_lines) if e2e_speedup_lines else '尚无可用端到端对比'}。",
+        "5. SignExp 与 RetroInfer GPU-only 的公平比较：本轮 SignExp kernel backend 仍不是完整 fused selector，和 RetroInfer 官方 fused CUDA 路径只能作为部分工程实现对比，不能作为最终 paper-ready 主结论。",
         "",
-        "核心阻塞：" + "；".join(blocking) + "。",
+        "## 核心阻塞",
+        "",
+        "；".join(blocking) + "。",
         "",
         "## 结果文件",
         "",
-        "- `reports_only/results_tables/phase2sys2_environment_audit.csv`",
-        "- `reports_only/results_tables/phase2sys2_real_generation_parity.csv`",
-        "- `reports_only/results_tables/phase2sys2_end2end_throughput_gpu7.csv`",
-        "- `reports_only/results_tables/phase2sys2_latency_breakdown_by_method.csv`",
-        "- `reports_only/results_tables/phase2sys2_kernel_implementation_status.csv`",
-        "",
-        "## 边界",
-        "",
-        "SignExpGpuOnlyFastPath 本轮仍是 PyTorch/FlashAttention prototype。没有完成 SignExp custom score/topk 或 gather_concat kernel，因此不能把本轮结果写成最终系统性能主表结论。",
+        "- `reports_only/results_tables/phase2sys3_real_generation_parity.csv`",
+        "- `reports_only/results_tables/phase2sys3_selected_token_parity.csv`",
+        "- `reports_only/results_tables/phase2sys3_kernel_numeric_parity.csv`",
+        "- `reports_only/results_tables/phase2sys3_end2end_throughput_gpu7.csv`",
+        "- `reports_only/results_tables/phase2sys3_latency_breakdown_by_method.csv`",
+        "- `reports_only/results_tables/phase2sys3_latency_breakdown_by_stage.csv`",
+        "- `reports_only/results_tables/phase2sys3_kernel_speedup.csv`",
+        "- `reports_only/results_tables/phase2sys3_kernel_implementation_status.csv`",
     ]
     (REPORT / "FINAL_REPORT_zh.md").write_text("\n".join(final) + "\n", encoding="utf-8")
     (REPORT / "ENVIRONMENT_AUDIT_zh.md").write_text(
-        "# Environment Audit\n\n环境 CSV 已生成：`results_tables/phase2sys2_environment_audit.csv`。\n",
+        "# Environment Audit\n\n环境 CSV 已生成：`results_tables/phase2sys3_environment_audit.csv`。\n",
         encoding="utf-8",
     )
     (REPORT / "PARITY_AUDIT_zh.md").write_text(
-        "# Parity Audit\n\n真实 parity 表已生成：`results_tables/phase2sys2_real_generation_parity.csv`、`phase2sys2_real_selected_token_parity.csv`、`phase2sys2_logits_or_score_parity.csv`。\n",
+        "# Parity Audit\n\n真实 parity 表已生成：`results_tables/phase2sys3_real_generation_parity.csv`、`phase2sys3_selected_token_parity.csv`。kernel 数值 parity 表已生成：`phase2sys3_kernel_numeric_parity.csv`。\n",
         encoding="utf-8",
     )
     (REPORT / "END2END_THROUGHPUT_zh.md").write_text(
-        "# End-to-End Throughput\n\n端到端吞吐表已生成：`results_tables/phase2sys2_end2end_throughput_gpu7.csv`。\n",
+        "# End-to-End Throughput\n\n端到端吞吐表已生成：`results_tables/phase2sys3_end2end_throughput_gpu7.csv`。前三类 Phase2-SYS2 baseline 行在同 GPU7/同模型/同 dtype/同 gen_len 口径下复用；`SignExpGpuOnlyFastPath kernel` 为本轮重跑。\n",
         encoding="utf-8",
     )
     (REPORT / "LATENCY_BREAKDOWN_zh.md").write_text(
-        "# Latency Breakdown\n\n分阶段 latency 表已生成：`results_tables/phase2sys2_latency_breakdown_by_method.csv` 和 `phase2sys2_latency_breakdown_by_stage.csv`。未拆出的阶段在公平性报告中标注。\n",
+        "# Latency Breakdown\n\n分阶段 latency 表已生成：`results_tables/phase2sys3_latency_breakdown_by_method.csv` 和 `phase2sys3_latency_breakdown_by_stage.csv`。\n",
         encoding="utf-8",
     )
     (REPORT / "KERNEL_IMPLEMENTATION_zh.md").write_text(
-        "# Kernel Implementation\n\nkernel 状态表已生成：`results_tables/phase2sys2_kernel_implementation_status.csv`。结论：RetroInfer 官方 CUDA kernels 可用；SignExp custom kernel 未完成。\n",
+        "# Kernel Implementation\n\n已实现 `attn_hub/signexp_gpu_attn.py` 中的 Triton `signexp_score` kernel 和 Triton `signexp_gather_concat` kernel。默认端到端 kernel backend 只启用 gather_concat；score kernel 在真实 parity 中改变 selected token hash，因此没有作为默认端到端路径启用。`signexp_score_topk` 仍未完整 fused，因为 topk/shared union 继续使用 PyTorch。\n",
         encoding="utf-8",
     )
     fairness = [
@@ -785,19 +1084,59 @@ def write_reports() -> None:
         "- 所有已完成吞吐实验固定 `CUDA_VISIBLE_DEVICES=7`，Python 内部仅 `cuda:0`。",
         "- 模型固定 `/models/Llama-3.1-8B-Instruct`，dtype 固定 bf16，batch_size=1，ignore_eos=true。",
         "- synthetic throughput 使用相同 token ids；真实 parity 使用本地 LongBench qasper/hotpotqa/triviaqa 指定样本。",
-        "- RetroInfer 16K/100tok 会进入 GPU-only dense fallback；32K 才覆盖 sparse/index GPU-only 路径。",
-        "- SignExpGpuOnlyFastPath 没有 custom kernel，和 RetroInfer fused CUDA path 不是最终公平系统实现对比。",
+        "- Phase2-SYS2 baseline 行复用同 GPU7 同脚本口径；`SignExpGpuOnlyFastPath kernel` 必须来自本轮 raw_results。",
+        "- SignExp 当前为 partial custom-kernel backend；RetroInfer GPU-only 仍拥有官方 fused CUDA selector/gather 路径，因此最终公平系统结论仍需完整 fused score_topk 后重跑。",
     ]
     (REPORT / "RETRO_SIGNEXP_FAIRNESS_AUDIT_zh.md").write_text("\n".join(fairness) + "\n", encoding="utf-8")
+    paper = [
+        "# Paper Readiness Audit",
+        "",
+        f"- final_status: `{run_status}`",
+        f"- paper_ready_candidate: `{str(run_status == 'paper_ready_candidate').lower()}`",
+        f"- custom kernel end-to-end: `{str(signexp_custom_kernel_end2end).lower()}`",
+        f"- score kernel compiled: `{str(score_kernel).lower()}`",
+        f"- score kernel end-to-end: `{str(score_kernel_end2end).lower()}`",
+        f"- gather kernel: `{str(gather_kernel).lower()}`",
+        f"- fused topk/shared union kernel: `{str(full_score_topk_custom).lower()}`",
+        "",
+        "判定：不能写作 paper-ready。主要原因是 selector topk/shared union 仍是 PyTorch，并且 compact attention 没有 custom kernel。",
+    ]
+    (REPORT / "PAPER_READINESS_AUDIT_zh.md").write_text("\n".join(paper) + "\n", encoding="utf-8")
     next_actions = [
         "# Next Actions",
         "",
-        "1. 实现 `signexp_score_topk` custom CUDA/Triton kernel，并保持 selected token hash parity。",
-        "2. 实现 `signexp_gather_concat` fused gather kernel。",
-        "3. 在 custom kernels 接入后重跑 16K/32K/100tok 端到端吞吐。",
-        "4. 将 LongBench parity 扩展到更多样本和完整 max_new_tokens。",
+        "1. 将 `signexp_score_topk` 从 Triton score + PyTorch topk 推进到 block topk + final merge，保持 selected token hash parity。",
+        "2. 将 compact attention 从 torch matmul/softmax 替换为 FlashAttention compact-buffer 路径或 fused custom kernel。",
+        "3. 在 fused topk 完成后重跑 qasper/hotpotqa/triviaqa parity 与 16K/32K/100tok 端到端主表。",
+        "4. 扩展 LongBench parity 样本数量后再考虑 paper-ready 主结论。",
     ]
     (REPORT / "NEXT_ACTIONS_zh.md").write_text("\n".join(next_actions) + "\n", encoding="utf-8")
+
+    changelog = [
+        "# Code Changelog",
+        "",
+        "- `attn_hub/signexp_gpu_attn.py`: 新增 Triton score kernel、Triton gather_concat kernel、`triton` backend 和 warmup helper。",
+        "- `config/config.py`: `--signexp_fast_backend` 增加 `triton` 选项。",
+        "- `scripts/phase2sys2_system_eval.py`: 升级为 Phase2-SYS3 输出口径，新增 kernel numeric parity、kernel speedup、kernel backend e2e 和报告生成。",
+    ]
+    commands = [
+        "# Commands And Env",
+        "",
+        "- Python: `/tmp/retroinfer-venv-ssp/bin/python`",
+        "- GPU: `CUDA_VISIBLE_DEVICES=7`",
+        "- 关键命令：",
+        "  - `CUDA_VISIBLE_DEVICES=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys2_system_eval.py kernel_numeric`",
+        "  - `CUDA_VISIBLE_DEVICES=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys2_system_eval.py parity --parity-gen-len 32`",
+        "  - `CUDA_VISIBLE_DEVICES=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys2_system_eval.py e2e --methods 'SignExpGpuOnlyFastPath kernel' --context-lens 16384,32768 --gen-len 100`",
+        "  - `CUDA_VISIBLE_DEVICES=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys2_system_eval.py reports`",
+    ]
+    for path, lines in [
+        (RUN / "CODE_CHANGELOG_zh.md", changelog),
+        (REPORT / "CODE_CHANGELOG_zh.md", changelog),
+        (RUN / "COMMANDS_AND_ENV_zh.md", commands),
+        (REPORT / "COMMANDS_AND_ENV_zh.md", commands),
+    ]:
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def parse_args() -> argparse.Namespace:
@@ -809,8 +1148,11 @@ def parse_args() -> argparse.Namespace:
     e.add_argument("--context-lens", type=lambda s: [int(x) for x in s.split(",") if x], default=[16384, 32768])
     e.add_argument("--gen-len", type=int, default=100)
     e.add_argument("--methods", type=lambda s: [x.strip() for x in s.split(",") if x.strip()], default=None)
-    e.add_argument("--signexp-fast-backend", choices=["torch", "flash"], default="torch")
+    e.add_argument("--signexp-fast-backend", choices=["torch", "flash", "triton"], default="torch")
     e.add_argument("--profile-stages", action="store_true")
+    k = sub.add_parser("kernel_numeric")
+    k.add_argument("--context-lens", type=lambda s: [int(x) for x in s.split(",") if x], default=[16384, 32768])
+    k.add_argument("--repeats", type=int, default=20)
     sub.add_parser("reports")
     sub.add_parser("env")
     return parser.parse_args()
@@ -823,6 +1165,8 @@ def main() -> None:
         run_parity(args)
     elif args.mode == "e2e":
         run_e2e(args)
+    elif args.mode == "kernel_numeric":
+        run_kernel_numeric(args)
     elif args.mode == "reports":
         write_reports()
     elif args.mode == "env":

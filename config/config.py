@@ -62,7 +62,7 @@ def add_config_args(parser):
                         help="Write native SignExpGlobalNoStatic per-layer per-step visible-token logs.")
     parser.add_argument("--signexp_layer_step_log_dir", type=str, default="results/signexp_layer_step_logs",
                         help="Output directory for native SignExpGlobalNoStatic visible-token logs.")
-    parser.add_argument("--signexp_fast_backend", type=str, default="torch", choices=["torch", "flash"],
+    parser.add_argument("--signexp_fast_backend", type=str, default="torch", choices=["torch", "flash", "triton"],
                         help="Backend for SignExpGpuOnlyFastPath compact attention.")
     parser.add_argument("--phase2sys1_profile", action="store_true",
                         help="Collect CUDA-event SignExp fast-path stage timing records.")
@@ -223,9 +223,10 @@ def generate_config(
                 {
                     "method_name": "SignExpGpuOnlyFastPath",
                     "signexp_fast_backend": str(signexp_fast_backend),
+                    "signexp_triton_score": False,
                     "phase2sys1_profile": bool(phase2sys1_profile),
                     "gpu_only": True,
-                    "implementation": "pytorch_vectorized_fastpath",
+                    "implementation": "triton_gather_partial_fastpath" if str(signexp_fast_backend) == "triton" else "pytorch_vectorized_fastpath",
                     "reference_method": "SignExpGlobalSink4CompOptimized",
                 }
             )
