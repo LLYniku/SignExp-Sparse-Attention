@@ -62,7 +62,19 @@ def add_config_args(parser):
                         help="Write native SignExpGlobalNoStatic per-layer per-step visible-token logs.")
     parser.add_argument("--signexp_layer_step_log_dir", type=str, default="results/signexp_layer_step_logs",
                         help="Output directory for native SignExpGlobalNoStatic visible-token logs.")
-    parser.add_argument("--signexp_fast_backend", type=str, default="torch", choices=["torch", "flash", "triton", "deep_triton"],
+    parser.add_argument("--signexp_fast_backend", type=str, default="torch", choices=[
+                            "torch",
+                            "flash",
+                            "triton",
+                            "deep_triton",
+                            "custom_union_refscore",
+                            "custom_union_gather",
+                            "custom_union_gather_flash",
+                            "candidate_union_m025",
+                            "candidate_union_m050",
+                            "candidate_union_m075",
+                            "candidate_union_m100",
+                        ],
                         help="Backend for SignExpGpuOnlyFastPath compact attention.")
     parser.add_argument("--phase2sys1_profile", action="store_true",
                         help="Collect CUDA-event SignExp fast-path stage timing records.")
@@ -226,15 +238,17 @@ def generate_config(
                     "signexp_triton_score": False,
                     "phase2sys1_profile": bool(phase2sys1_profile),
                     "gpu_only": True,
-                    "implementation": (
-                        "deep_triton_score_union_gather_flash"
-                        if str(signexp_fast_backend) == "deep_triton"
-                        else (
-                            "triton_gather_partial_fastpath"
-                            if str(signexp_fast_backend) == "triton"
-                            else "pytorch_vectorized_fastpath"
-                        )
-                    ),
+                    "implementation": {
+                        "deep_triton": "deep_triton_score_union_gather_flash",
+                        "triton": "triton_gather_partial_fastpath",
+                        "custom_union_refscore": "torch_score_topk_cuda_custom_union",
+                        "custom_union_gather": "torch_score_topk_cuda_custom_union_triton_gather",
+                        "custom_union_gather_flash": "torch_score_topk_cuda_custom_union_triton_gather_flash",
+                        "candidate_union_m025": "candidate_limited_union_m025_prototype",
+                        "candidate_union_m050": "candidate_limited_union_m050_prototype",
+                        "candidate_union_m075": "candidate_limited_union_m075_prototype",
+                        "candidate_union_m100": "candidate_limited_union_m100",
+                    }.get(str(signexp_fast_backend), "pytorch_vectorized_fastpath"),
                     "reference_method": "SignExpGlobalSink4CompOptimized",
                 }
             )

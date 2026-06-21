@@ -85,6 +85,50 @@ __global__ void copy_selected(
     }
 }
 
+__global__ void rank_major_union_from_topk_kernel(
+    const long* topk_indices,
+    const long* forced,
+    long* out,
+    unsigned char* visited,
+    int heads,
+    int candidates_per_head,
+    int token_budget,
+    int forced_count,
+    int tokens) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+
+    int out_count = 0;
+    for (int i = 0; i < forced_count && out_count < token_budget; ++i) {
+        long token = forced[i];
+        if (token >= 0 && token < tokens && visited[token] == 0) {
+            visited[token] = 1;
+            out[out_count++] = token;
+        }
+    }
+
+    for (int rank = 0; rank < candidates_per_head && out_count < token_budget; ++rank) {
+        for (int head = 0; head < heads && out_count < token_budget; ++head) {
+            long token = topk_indices[static_cast<int64_t>(head) * candidates_per_head + rank];
+            if (token >= 0 && token < tokens && visited[token] == 0) {
+                visited[token] = 1;
+                out[out_count++] = token;
+            }
+        }
+    }
+
+    // This mirrors the vectorized reference behavior for pathological duplicate
+    // candidate sets: keep the requested visible budget instead of returning a
+    // shorter tensor. Normal SignExp top-k inputs reach token_budget before this.
+    for (int token = 0; token < tokens && out_count < token_budget; ++token) {
+        if (visited[token] == 0) {
+            visited[token] = 1;
+            out[out_count++] = token;
+        }
+    }
+}
+
 inline void check_cuda(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
@@ -206,6 +250,58 @@ torch::Tensor rank_major_union(torch::Tensor scores, int64_t token_budget, torch
     return out;
 }
 
+torch::Tensor rank_major_union_from_topk(
+    torch::Tensor topk_indices,
+    int64_t token_budget,
+    torch::Tensor forced_indices,
+    int64_t seq_len) {
+    TORCH_CHECK(topk_indices.is_cuda(), "topk_indices must be CUDA");
+    TORCH_CHECK(forced_indices.is_cuda(), "forced_indices must be CUDA");
+    TORCH_CHECK(topk_indices.dim() == 2, "topk_indices must be [heads, candidates_per_head]");
+    TORCH_CHECK(forced_indices.dim() == 1, "forced_indices must be 1-D");
+    TORCH_CHECK(topk_indices.size(0) > 0, "topk_indices must have at least one head");
+    TORCH_CHECK(seq_len > 0, "seq_len must be positive");
+
+    auto device = topk_indices.device();
+    auto stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
+    int heads = static_cast<int>(topk_indices.size(0));
+    int candidates_per_head = static_cast<int>(topk_indices.size(1));
+    int tokens = static_cast<int>(seq_len);
+    int k = static_cast<int>(std::min<int64_t>(std::max<int64_t>(token_budget, 0), seq_len));
+    if (k <= 0) {
+        return torch::empty({0}, torch::TensorOptions().device(device).dtype(torch::kLong));
+    }
+
+    auto forced_all = forced_indices.to(torch::kLong).contiguous();
+    int forced_count = static_cast<int>(std::min<int64_t>(forced_all.numel(), k));
+    auto forced = forced_all;
+    if (forced_all.numel() > forced_count) {
+        forced = forced_all.narrow(0, 0, forced_count).contiguous();
+    }
+    auto topk = topk_indices.to(torch::kLong).contiguous();
+    auto out = torch::empty({k}, torch::TensorOptions().device(device).dtype(torch::kLong));
+    auto visited = torch::empty({tokens}, torch::TensorOptions().device(device).dtype(torch::kUInt8));
+    check_cuda(cudaMemsetAsync(visited.data_ptr<unsigned char>(), 0, static_cast<size_t>(tokens), stream), "clear visited");
+
+    rank_major_union_from_topk_kernel<<<1, 1, 0, stream>>>(
+        topk.data_ptr<long>(),
+        forced.data_ptr<long>(),
+        out.data_ptr<long>(),
+        visited.data_ptr<unsigned char>(),
+        heads,
+        candidates_per_head,
+        k,
+        forced_count,
+        tokens);
+    check_cuda(cudaGetLastError(), "rank major union from topk");
+
+    auto out_begin = thrust::device_pointer_cast(out.data_ptr<long>());
+    thrust::sort(thrust::cuda::par.on(stream), out_begin, out_begin + k);
+    check_cuda(cudaGetLastError(), "sort selected topk-union output");
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rank_major_union", &rank_major_union, "SignExp rank-major shared union (CUDA)");
+    m.def("rank_major_union_from_topk", &rank_major_union_from_topk, "SignExp rank-major shared union from per-head topk indices (CUDA)");
 }
