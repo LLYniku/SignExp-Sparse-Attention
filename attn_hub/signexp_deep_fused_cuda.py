@@ -18,7 +18,7 @@ def _load_ext():
     verbose = bool(int(os.environ.get("SIGNEXP_DEEP_FUSED_VERBOSE", "0")))
     os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("SIGNEXP_DEEP_FUSED_ARCH_LIST", "8.0")
     _EXT = load(
-        name="signexp_deep_fused_ext_sys5_sm80",
+        name="signexp_deep_fused_ext_sys6_sm80",
         sources=[str(this_dir / "signexp_deep_fused_ext.cu")],
         extra_cflags=["-O3"],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
