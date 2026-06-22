@@ -80,7 +80,10 @@ def add_config_args(parser):
                             "block_topm_adaptive_union_gather",
                             "fused_score_topm_union_gather",
                             "lut_fused_topm_union_gather",
+                            "score_epilogue_topm_b512_m64",
+                            "score_epilogue_topm_b1024_m128",
                             "best_sys6",
+                            "best_sys7",
                         ],
                         help="Backend for SignExpGpuOnlyFastPath compact attention.")
     parser.add_argument("--phase2sys1_profile", action="store_true",
@@ -261,7 +264,10 @@ def generate_config(
                         "block_topm_adaptive_union_gather": "sys6_block_topm_adaptive_exact_custom_union_triton_gather",
                         "fused_score_topm_union_gather": "sys6_fused_refscore_topm_union_gather",
                         "lut_fused_topm_union_gather": "sys6_lut_g16_fused_topm_union_gather",
+                        "score_epilogue_topm_b512_m64": "sys7_score_epilogue_local_topm_b512_m64_custom_union_triton_gather",
+                        "score_epilogue_topm_b1024_m128": "sys7_score_epilogue_local_topm_b1024_m128_custom_union_triton_gather",
                         "best_sys6": "sys6_best_parity_preserving_runtime_choice",
+                        "best_sys7": "sys7_best_parity_preserving_runtime_choice",
                     }.get(str(signexp_fast_backend), "pytorch_vectorized_fastpath"),
                     "reference_method": "SignExpGlobalSink4CompOptimized",
                 }

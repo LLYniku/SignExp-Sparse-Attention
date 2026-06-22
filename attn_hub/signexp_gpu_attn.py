@@ -173,6 +173,61 @@ if triton is not None:
         )
 
     @triton.jit
+    def _signexp_score_epilogue_topm_kernel(
+        query_ptr,
+        key_ptr,
+        out_score_ptr,
+        out_index_ptr,
+        num_heads: tl.constexpr,
+        total_tokens,
+        head_dim: tl.constexpr,
+        q_stride_b: tl.constexpr,
+        q_stride_h: tl.constexpr,
+        q_stride_d: tl.constexpr,
+        k_stride_b: tl.constexpr,
+        k_stride_h: tl.constexpr,
+        k_stride_t: tl.constexpr,
+        k_stride_d: tl.constexpr,
+        block_count: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        LOCAL_M: tl.constexpr,
+        scale: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_block = tl.program_id(1)
+        bdx = pid_bh // num_heads
+        hdx = pid_bh - bdx * num_heads
+        offs_t = pid_block * BLOCK_T + tl.arange(0, BLOCK_T)
+        offs_d = tl.arange(0, BLOCK_D)
+
+        q = tl.load(
+            query_ptr + bdx * q_stride_b + hdx * q_stride_h + offs_d * q_stride_d,
+            mask=offs_d < head_dim,
+            other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            key_ptr
+            + bdx * k_stride_b
+            + hdx * k_stride_h
+            + offs_t[:, None] * k_stride_t
+            + offs_d[None, :] * k_stride_d,
+            mask=(offs_t[:, None] < total_tokens) & (offs_d[None, :] < head_dim),
+            other=0.0,
+        ).to(tl.float32)
+        scores = tl.sum(k * q[None, :], axis=1) * scale
+        scores = tl.where(offs_t < total_tokens, scores, -float("inf"))
+        large_index = total_tokens + BLOCK_T + 1
+        base = (pid_bh * block_count + pid_block) * LOCAL_M
+
+        for m in tl.static_range(0, LOCAL_M):
+            best_score = tl.max(scores, axis=0)
+            best_index = tl.min(tl.where(scores == best_score, offs_t, large_index), axis=0)
+            tl.store(out_score_ptr + base + m, best_score)
+            tl.store(out_index_ptr + base + m, best_index)
+            scores = tl.where(offs_t == best_index, -float("inf"), scores)
+
+    @triton.jit
     def _signexp_gather_concat_kernel(
         key_ptr,
         value_ptr,
@@ -251,6 +306,7 @@ if triton is not None:
 else:
     _signexp_score_kernel = None
     _signexp_lut2_score_kernel = None
+    _signexp_score_epilogue_topm_kernel = None
     _signexp_gather_concat_kernel = None
 
 
@@ -371,6 +427,77 @@ def signexp_score_lut2_triton(
     return out
 
 
+def signexp_score_epilogue_topm_triton(
+    query_h: torch.Tensor,
+    signexp_key_h: torch.Tensor,
+    *,
+    block_size: int,
+    local_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute block-local SignExp TopM candidates without materializing full scores.
+
+    Returns:
+        top_scores: float32 [B, H, num_blocks, local_m]
+        top_indices: int64 [B, H, num_blocks, local_m]
+    """
+    _require_triton()
+    if not (query_h.is_cuda and signexp_key_h.is_cuda):
+        raise RuntimeError("Triton SignExp score-epilogue TopM kernel requires CUDA tensors")
+    if query_h.ndim != 4 or signexp_key_h.ndim != 4 or int(query_h.shape[2]) != 1:
+        raise ValueError("Expected query [B,H,1,D] and key [B,H,T,D]")
+    bsz, num_heads, _, head_dim = query_h.shape
+    if int(signexp_key_h.shape[0]) != int(bsz) or int(signexp_key_h.shape[1]) != int(num_heads):
+        raise ValueError("query and key batch/head dimensions must match")
+    if int(signexp_key_h.shape[-1]) != int(head_dim):
+        raise ValueError("query and key head_dim must match")
+    if int(head_dim) > 256:
+        raise ValueError(f"Unsupported head_dim for score-epilogue TopM kernel: {head_dim}")
+    block_size = int(block_size)
+    local_m = int(local_m)
+    if block_size not in {128, 256, 512, 1024}:
+        raise ValueError(f"Unsupported block_size for score-epilogue TopM: {block_size}")
+    if local_m <= 0 or local_m > block_size:
+        raise ValueError(f"local_m must be in [1, block_size], got {local_m}")
+
+    total_tokens = int(signexp_key_h.shape[2])
+    block_count = triton.cdiv(total_tokens, block_size)
+    top_scores = torch.empty(
+        (int(bsz), int(num_heads), int(block_count), local_m),
+        dtype=torch.float32,
+        device=query_h.device,
+    )
+    top_indices = torch.empty(
+        (int(bsz), int(num_heads), int(block_count), local_m),
+        dtype=torch.long,
+        device=query_h.device,
+    )
+    block_d = triton.next_power_of_2(int(head_dim))
+    grid = (int(bsz) * int(num_heads), int(block_count))
+    _signexp_score_epilogue_topm_kernel[grid](
+        query_h,
+        signexp_key_h,
+        top_scores,
+        top_indices,
+        int(num_heads),
+        total_tokens,
+        int(head_dim),
+        int(query_h.stride(0)),
+        int(query_h.stride(1)),
+        int(query_h.stride(3)),
+        int(signexp_key_h.stride(0)),
+        int(signexp_key_h.stride(1)),
+        int(signexp_key_h.stride(2)),
+        int(signexp_key_h.stride(3)),
+        int(block_count),
+        BLOCK_T=block_size,
+        BLOCK_D=block_d,
+        LOCAL_M=local_m,
+        scale=1.0 / math.sqrt(float(head_dim)),
+        num_warps=8,
+    )
+    return top_scores, top_indices
+
+
 def signexp_gather_concat_triton(
     key_row_kv: torch.Tensor,
     value_row_kv: torch.Tensor,
@@ -456,6 +583,7 @@ def warmup_signexp_triton_kernels(
         sk = torch.randn((1, 32, 256, int(head_dim)), device=device, dtype=dtype)
         _ = signexp_score_triton(q, sk)
         _ = signexp_score_lut2_triton(q, sk, group_size=8)
+        _ = signexp_score_epilogue_topm_triton(q, sk, block_size=128, local_m=16)
         key = torch.randn((1, 8, 256, int(head_dim)), device=device, dtype=dtype)
         value = torch.randn_like(key)
         selected = torch.arange(128, device=device, dtype=torch.long)
@@ -890,6 +1018,107 @@ def _select_shared_signexp_indices_block_topm_adaptive(
     return selected_idx, metadata
 
 
+def _select_shared_signexp_indices_score_epilogue_topm(
+    *,
+    topm_scores: torch.Tensor,
+    topm_indices: torch.Tensor,
+    cur_len: int,
+    prompt_len: int,
+    config: dict[str, Any],
+    preserve_mode: str,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    if signexp_rank_major_union_from_topk_cuda is None:
+        raise RuntimeError(
+            "SignExp SYS7 score-epilogue TopM path requires the custom union CUDA extension: "
+            f"{_SIGNEXP_DEEP_FUSED_IMPORT_ERROR}"
+        )
+    selector_rule = str(config.get("shared_selection_rule", "rank_major_union"))
+    if selector_rule != "rank_major_union":
+        raise ValueError(
+            "SignExp score-epilogue TopM path currently only supports "
+            f"rank_major_union, got {selector_rule!r}"
+        )
+    if bool(config.get("selector_use_idf", False)):
+        raise ValueError("SignExp score-epilogue TopM path does not support selector_use_idf")
+
+    retrieval_ratio = float(config.get("retrieval_budget", 0.018))
+    gen_keep = int(config.get("gen_keep", 1024))
+    retro_default_budget_match = bool(config.get("retro_default_budget_match", False))
+
+    if retro_default_budget_match:
+        (
+            forced_indices,
+            effective_budget,
+            static_compensation,
+            gen_visible_tokens,
+            _,
+            budget_components,
+        ) = _signexpglobal_retro_default_forced_indices_and_budget(
+            prompt_len=prompt_len,
+            cur_len=cur_len,
+            retrieval_budget=retrieval_ratio,
+            preserve_mode=preserve_mode,
+        )
+        retrieval_tokens = int(budget_components["retrieval_tokens"])
+    else:
+        retrieval_tokens = _retro_retrieval_budget_tokens(prompt_len, retrieval_ratio)
+        forced_indices, effective_budget, static_compensation, gen_visible_tokens, _ = (
+            _signexpglobal_forced_indices_and_budget(
+                prompt_len=prompt_len,
+                cur_len=cur_len,
+                retrieval_tokens=retrieval_tokens,
+                gen_keep=gen_keep,
+                preserve_mode=preserve_mode,
+            )
+        )
+        budget_components = None
+
+    candidate_count = 0
+    selected_hash_matched_reference = ""
+    if effective_budget >= cur_len:
+        selected_idx = torch.arange(cur_len, dtype=torch.long, device=topm_indices.device)
+    else:
+        forced_indices = list(dict.fromkeys(int(i) for i in forced_indices if 0 <= int(i) < int(cur_len)))
+        forced_tensor = torch.tensor(forced_indices, dtype=torch.long, device=topm_indices.device)
+        remaining_k = max(0, int(effective_budget) - int(forced_tensor.numel()))
+        if remaining_k <= 0:
+            selected_idx = torch.sort(forced_tensor[: int(effective_budget)]).values
+        else:
+            heads = int(topm_indices.shape[0])
+            cand_idx = topm_indices.reshape(heads, -1).contiguous()
+            cand_scores = topm_scores.reshape(heads, -1).contiguous()
+            valid = cand_idx < int(cur_len)
+            cand_scores = torch.where(valid, cand_scores, torch.full_like(cand_scores, -float("inf")))
+            if forced_tensor.numel() > 0:
+                forced_mask = torch.isin(cand_idx, forced_tensor)
+                cand_scores = torch.where(forced_mask, torch.full_like(cand_scores, -float("inf")), cand_scores)
+            final_k = min(int(remaining_k), int(cand_idx.shape[1]))
+            top_pos = torch.topk(cand_scores, k=final_k, dim=-1).indices
+            topk_indices = cand_idx.gather(1, top_pos).contiguous()
+            candidate_count = int(cand_idx.shape[1])
+            selected_idx = signexp_rank_major_union_from_topk_cuda(
+                topk_indices,
+                int(effective_budget),
+                forced_tensor,
+                int(cur_len),
+            )
+
+    metadata = {
+        "forced_indices": forced_indices,
+        "effective_budget": int(effective_budget),
+        "retrieval_tokens": int(retrieval_tokens),
+        "static_compensation": int(static_compensation),
+        "gen_visible_tokens": int(gen_visible_tokens),
+        "budget_components": budget_components,
+        "custom_union_candidate_count": int(candidate_count),
+        "custom_union_remaining_k": "",
+        "custom_union_candidate_fraction": "",
+        "block_topm_final_local_m": int(config.get("score_epilogue_local_m", 0)),
+        "block_topm_selected_hash_matched_reference": selected_hash_matched_reference,
+    }
+    return selected_idx, metadata
+
+
 def signexp_select_indices_for_parity(
     query_states: torch.Tensor,
     signexp_key_states: torch.Tensor,
@@ -1021,7 +1250,10 @@ def signexp_gpu_only_fastpath_decode_attn(
         "block_topm_adaptive_union_gather",
         "fused_score_topm_union_gather",
         "lut_fused_topm_union_gather",
+        "score_epilogue_topm_b512_m64",
+        "score_epilogue_topm_b1024_m128",
         "best_sys6",
+        "best_sys7",
     }
     if backend not in {"torch", "flash", "triton", "deep_triton", *custom_union_backends}:
         raise ValueError(f"Unsupported SignExpGpuOnlyFastPath backend: {backend}")
@@ -1036,6 +1268,16 @@ def signexp_gpu_only_fastpath_decode_attn(
         "lut_fused_topm_union_gather",
     }
     use_block_topm = backend == "block_topm_adaptive_union_gather"
+    use_score_epilogue_topm = backend in {
+        "score_epilogue_topm_b512_m64",
+        "score_epilogue_topm_b1024_m128",
+    }
+    if backend == "score_epilogue_topm_b512_m64":
+        signexpglobal_config["score_epilogue_block_size"] = 512
+        signexpglobal_config["score_epilogue_local_m"] = 64
+    elif backend == "score_epilogue_topm_b1024_m128":
+        signexpglobal_config["score_epilogue_block_size"] = 1024
+        signexpglobal_config["score_epilogue_local_m"] = 128
     candidate_fraction_by_backend = {
         "candidate_union_m025": 0.25,
         "candidate_union_m050": 0.50,
@@ -1060,6 +1302,9 @@ def signexp_gpu_only_fastpath_decode_attn(
         "fused_score_topm_union_gather",
         "lut_fused_topm_union_gather",
         "best_sys6",
+        "best_sys7",
+        "score_epilogue_topm_b512_m64",
+        "score_epilogue_topm_b1024_m128",
     }
     use_flash_compact = backend in {"deep_triton", "custom_union_gather_flash"}
 
@@ -1108,8 +1353,18 @@ def signexp_gpu_only_fastpath_decode_attn(
 
     stage_totals: dict[str, float] = {}
     head_dim = int(query_h.shape[-1])
+    signexp_scores = None
+    topm_scores = None
+    topm_indices = None
     with _profile_stage(stage_totals, "selector_score_ms", profile_enabled, query_h.device):
-        if use_triton_score:
+        if use_score_epilogue_topm:
+            topm_scores, topm_indices = signexp_score_epilogue_topm_triton(
+                query_h,
+                signexp_key_h,
+                block_size=int(signexpglobal_config["score_epilogue_block_size"]),
+                local_m=int(signexpglobal_config["score_epilogue_local_m"]),
+            )
+        elif use_triton_score:
             signexp_scores = signexp_score_triton(query_h, signexp_key_h)
         elif use_lut_score:
             lut_group_size = {
@@ -1131,10 +1386,21 @@ def signexp_gpu_only_fastpath_decode_attn(
         with _profile_stage(stage_totals, "fixed_merge_ms", profile_enabled, query_h.device):
             cur_query = query_h[bdx : bdx + 1]
             cur_signexp_key = signexp_key_h[bdx : bdx + 1, :, :cur_len, :]
-            cur_scores = signexp_scores[bdx : bdx + 1, :, :, :cur_len]
+            cur_scores = None if signexp_scores is None else signexp_scores[bdx : bdx + 1, :, :, :cur_len]
+            cur_topm_scores = None if topm_scores is None else topm_scores[bdx, :, :, :]
+            cur_topm_indices = None if topm_indices is None else topm_indices[bdx, :, :, :]
 
         with _profile_stage(stage_totals, "selector_topk_ms", profile_enabled, query_h.device):
-            if use_deep_union:
+            if use_score_epilogue_topm:
+                selected_idx, metadata = _select_shared_signexp_indices_score_epilogue_topm(
+                    topm_scores=cur_topm_scores,
+                    topm_indices=cur_topm_indices,
+                    cur_len=cur_len,
+                    prompt_len=prompt_len,
+                    config=signexpglobal_config,
+                    preserve_mode=preserve_mode,
+                )
+            elif use_deep_union:
                 selected_idx, metadata = _select_shared_signexp_indices_deep_cuda(
                     cur_scores=cur_scores,
                     cur_len=cur_len,
@@ -1178,6 +1444,9 @@ def signexp_gpu_only_fastpath_decode_attn(
             else signexpglobal_config.get("sample_id", 0)
         )
         if audit_key_h is not None:
+            audit_scores = signexp_scores
+            if audit_scores is None:
+                audit_scores = torch.matmul(query_h, signexp_key_h.transpose(2, 3)) / math.sqrt(head_dim)
             score_note = (
                 "weights are exact full softmax over the current kv sequence for the "
                 "SignExpGpuOnlyFastPath shared token set; selector semantics mirror "
@@ -1194,7 +1463,7 @@ def signexp_gpu_only_fastpath_decode_attn(
                 full_attn_cache=full_attn_cache,
                 query_states=query_h,
                 key_states=audit_key_h[:, :, :cur_len, :],
-                algorithm_scores=signexp_scores[:, :, :, :cur_len],
+                algorithm_scores=audit_scores[:, :, :, :cur_len],
                 selected_idx=selected_idx,
                 layer_idx=layer_idx,
                 bdx=bdx,
@@ -1273,17 +1542,25 @@ def signexp_gpu_only_fastpath_decode_attn(
                     "method": method_name,
                     "backend": backend,
                     "score_backend": (
-                        "triton_lut2"
-                        if use_lut_score
-                        else ("triton" if use_triton_score else "torch_matmul")
+                        "triton_score_epilogue_topm"
+                        if use_score_epilogue_topm
+                        else (
+                            "triton_lut2"
+                            if use_lut_score
+                            else ("triton" if use_triton_score else "torch_matmul")
+                        )
                     ),
                     "topk_backend": (
-                        "cuda_thrust_fullsort_rank_major_union"
-                        if use_deep_union
+                        "score_epilogue_local_topm_custom_cuda_union"
+                        if use_score_epilogue_topm
                         else (
-                            "block_topm_adaptive_custom_cuda_union"
-                            if use_block_topm
-                            else ("torch_topk_custom_cuda_union" if use_custom_union else "torch_topk_union")
+                            "cuda_thrust_fullsort_rank_major_union"
+                            if use_deep_union
+                            else (
+                                "block_topm_adaptive_custom_cuda_union"
+                                if use_block_topm
+                                else ("torch_topk_custom_cuda_union" if use_custom_union else "torch_topk_union")
+                            )
                         )
                     ),
                     "gather_backend": (
