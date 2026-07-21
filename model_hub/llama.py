@@ -7,9 +7,101 @@ from transformers import AutoTokenizer, LlamaForCausalLM, LlamaConfig
 from .LLM import LLM
 from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_cache_gpu
 from attn_hub import full_decode_attn, retroinfer_decode_attn, \
+                     signexpglobal_no_static_decode_attn, signexpglobal_no_static_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_optimized_decode_attn, signexpglobal_steady_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_perhead_optimized_decode_attn, \
+                     signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_extra_to_retrieval_optimized_decode_attn, \
+                     signexpglobal_sink4_comp_perhead_extra_to_retrieval_optimized_decode_attn, \
+                     quest_native_like_lastpage_decode_attn, exact_topk_optimized_decode_attn, \
+                     exact_topk_sink4_comp_optimized_decode_attn, \
+                     shared_exact_topk_sink4_comp_optimized_decode_attn, \
+                     answer_oracle_lowmass_shared_decode_attn, \
+                     answer_oracle_highmass_nonanswer_shared_decode_attn, \
+                     answer_oracle_random_matched_shared_decode_attn, \
+                     answer_oracle_random_perhead_static_decode_attn, \
+                     answer_oracle_random_global_shared_decode_attn, \
+                     answer_oracle_random_layer_shared_decode_attn, \
+                     answer_share_sum_min_shared_decode_attn, \
+                     answer_share_mean_max_min_shared_lam1p00_decode_attn, \
+                     selfindex_longbench_true_fixed_fullkv_decode_attn, \
+                     selfindex_signexp_fixed_fullkv_decode_attn, \
+                     signonly_fullkv_decode_attn, \
+                     signonly_selfindex_paper_mean_centered_fullkv_decode_attn, \
+                     signonly_selfindex_source_median_centered_fullkv_decode_attn, \
+                     signexp_gpu_only_fastpath_decode_attn, \
+                     c25_static_mask_fullkv_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import llama_31_8b_8_thresholds, llama_3_8b_8_thresholds
 from .minfer_patterns import llama_31_8b_best_patterns, llama_3_8b_best_patterns
+
+SIGNEXPGLOBAL_ATTN_TYPES = (
+    'SignExpGlobalNoStatic',
+    'SignExpGlobalNoStaticOptimized',
+    'SignExpGlobalSteadyOptimized',
+    'SignExpGlobalSink4CompOptimized',
+    'SignExpGpuOnlyFastPath',
+    'SignExpGlobalSink4CompPerHeadOptimized',
+    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
+    'SignExpGlobalSink4CompLayerMaxSharedOptimized',
+    'SignExpC21SweepSink4CompOptimized',
+    'SignExpGlobalSteady64ExtraToRetrievalOptimized',
+    'SignExpGlobalSink4CompExtraToRetrievalOptimized',
+    'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized',
+)
+SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES = (
+    'SignExpGlobalNoStaticOptimized',
+    'SignExpGlobalSteadyOptimized',
+    'SignExpGlobalSink4CompOptimized',
+    'SignExpGpuOnlyFastPath',
+    'SignExpGlobalSink4CompPerHeadOptimized',
+    'SignExpHybridSharedAlpha0p50Sink4CompOptimized',
+    'SignExpGlobalSink4CompLayerMaxSharedOptimized',
+    'SignExpC21SweepSink4CompOptimized',
+    'SignExpGlobalSteady64ExtraToRetrievalOptimized',
+    'SignExpGlobalSink4CompExtraToRetrievalOptimized',
+    'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized',
+)
+QUEST_ATTN_TYPES = ('QuestNativeLikeLastPage',)
+EXACT_TOPK_ATTN_TYPES = (
+    'ExactTopKOptimized',
+    'ExactTopKSink4CompOptimized',
+    'SharedExactTopKSink4CompOptimized',
+)
+ANSWER_ORACLE_ATTN_TYPES = (
+    'AnswerOracleLowMassShared',
+    'AnswerOracleHighMassNonanswerShared',
+    'AnswerOracleRandomMatchedShared',
+    'AnswerOracleRandomPerHeadStatic',
+    'AnswerOracleRandomGlobalShared',
+    'AnswerOracleRandomLayerShared',
+    'AnswerShareSumMinShared',
+    'AnswerShareMeanMaxMinSharedLam1p00',
+)
+SELFINDEX_ATTN_TYPES = (
+    'SelfIndexLongBenchTrueFixedFullKV',
+    'SelfIndexSignExpFixedFullKV',
+)
+SIGNONLY_ATTN_TYPES = (
+    'SignOnlyFullKV',
+    'SignOnlySelfIndexPaperMeanCenteredFullKV',
+    'SignOnlySelfIndexSourceMedianCenteredFullKV',
+)
+C25_STATIC_ATTN_TYPES = (
+    'C25StaticMaskFullKV',
+)
+FLASH_CACHE_ATTN_TYPES = (
+    ('Full_Flash_Attn',)
+    + SIGNEXPGLOBAL_ATTN_TYPES
+    + QUEST_ATTN_TYPES
+    + EXACT_TOPK_ATTN_TYPES
+    + ANSWER_ORACLE_ATTN_TYPES
+    + SELFINDEX_ATTN_TYPES
+    + SIGNONLY_ATTN_TYPES
+    + C25_STATIC_ATTN_TYPES
+)
 
 
 class LlamaLayer:
@@ -162,7 +254,7 @@ class LlamaModel(LLM):
         llama_config = attn_config
         
         # Init kv cache
-        if self.attention_type == 'Full_Flash_Attn':
+        if self.attention_type in FLASH_CACHE_ATTN_TYPES:
             self.kv_cache = flash_attn_cache(
                 valid_start = valid_start,
                 layer_num = self.num_layers,
@@ -177,6 +269,67 @@ class LlamaModel(LLM):
                 num_gpus = self.num_gpus,
                 model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
             )
+            if self.attention_type in SIGNEXPGLOBAL_ATTN_TYPES:
+                self.signexpglobal_config = llama_config.get(self.attention_type, {})
+                signexp_score_mode = str(self.signexpglobal_config.get("signexp_score_mode", "signexp"))
+                if self.attention_type in SIGNEXPGLOBAL_OPTIMIZED_ATTN_TYPES and signexp_score_mode == "signexp":
+                    self.kv_cache.enable_signexp_key_cache(
+                        int(self.signexpglobal_config.get("signexp_keep_bits", 2))
+                    )
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in QUEST_ATTN_TYPES:
+                self.quest_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in EXACT_TOPK_ATTN_TYPES:
+                self.exact_topk_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in ANSWER_ORACLE_ATTN_TYPES:
+                self.answer_oracle_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in SELFINDEX_ATTN_TYPES:
+                self.selfindex_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in SIGNONLY_ATTN_TYPES:
+                self.signonly_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            elif self.attention_type in C25_STATIC_ATTN_TYPES:
+                self.c25_static_config = llama_config.get(self.attention_type, {})
+                prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+                self.kv_cache.prompt_length_dict = {
+                    device_idx: prompt_length.to(device_idx)
+                    for device_idx in self.kv_cache.device_list
+                }
+                self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
         elif self.attention_type == 'RetroInfer':
             retroinfer_config = llama_config.get(self.attention_type)
 
@@ -205,6 +358,7 @@ class LlamaModel(LLM):
                     num_gpus = self.num_gpus,
                     model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
                 )
+                self.kv_cache.phase2sys2_profile = bool(retroinfer_config.get("phase2sys2_profile", False))
             else:   # Offload version
                 self.kv_cache = retroinfer_cache(
                     valid_start = valid_start,
@@ -228,6 +382,7 @@ class LlamaModel(LLM):
                     cache_ratio = retroinfer_config["cache_ratio"],
                     buffer_cluster_num = retroinfer_config["buffer_cluster_num"],
                     use_cuda_graph = retroinfer_config["use_cuda_graph"],
+                    force_sparse_short_input = retroinfer_config.get("force_sparse_short_input", False),
                     prefill_bsz = self.prefill_bsz,
                     num_gpus = self.num_gpus,
                     model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
@@ -238,7 +393,7 @@ class LlamaModel(LLM):
     
     def move(self):
         torch.cuda.empty_cache()
-        if self.attention_type == 'Full_Flash_Attn':
+        if self.attention_type in FLASH_CACHE_ATTN_TYPES:
             self.kv_cache.move_gpu()
         elif self.attention_type == 'RetroInfer':
             self.kv_cache.prepare_cache()
@@ -280,6 +435,156 @@ class LlamaModel(LLM):
     def decode_attention(self, query_states, key_states, value_states, layer_idx):
         if self.attention_type == 'Full_Flash_Attn':
             attn_out = full_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
+        elif self.attention_type == 'SignExpGlobalNoStatic':
+            attn_out = signexpglobal_no_static_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalNoStaticOptimized':
+            attn_out = signexpglobal_no_static_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSteadyOptimized':
+            attn_out = signexpglobal_steady_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSink4CompOptimized':
+            attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGpuOnlyFastPath':
+            attn_out = signexp_gpu_only_fastpath_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpHybridSharedAlpha0p50Sink4CompOptimized':
+            attn_out = signexpglobal_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSink4CompLayerMaxSharedOptimized':
+            attn_out = signexpglobal_sink4_comp_layermax_shared_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpC21SweepSink4CompOptimized':
+            attn_out = signexpglobal_sink4_comp_ansmass_sweep_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSink4CompPerHeadOptimized':
+            attn_out = signexpglobal_sink4_comp_perhead_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSteady64ExtraToRetrievalOptimized':
+            attn_out = signexpglobal_steady64_extra_to_retrieval_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSink4CompExtraToRetrievalOptimized':
+            attn_out = signexpglobal_sink4_comp_extra_to_retrieval_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'SignExpGlobalSink4CompPerHeadExtraToRetrievalOptimized':
+            attn_out = signexpglobal_sink4_comp_perhead_extra_to_retrieval_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signexpglobal_config
+            )
+        elif self.attention_type == 'QuestNativeLikeLastPage':
+            attn_out = quest_native_like_lastpage_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.quest_config
+            )
+        elif self.attention_type == 'ExactTopKOptimized':
+            attn_out = exact_topk_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.exact_topk_config
+            )
+        elif self.attention_type == 'ExactTopKSink4CompOptimized':
+            attn_out = exact_topk_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.exact_topk_config
+            )
+        elif self.attention_type == 'SharedExactTopKSink4CompOptimized':
+            attn_out = shared_exact_topk_sink4_comp_optimized_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.exact_topk_config
+            )
+        elif self.attention_type == 'AnswerOracleLowMassShared':
+            attn_out = answer_oracle_lowmass_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleHighMassNonanswerShared':
+            attn_out = answer_oracle_highmass_nonanswer_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomMatchedShared':
+            attn_out = answer_oracle_random_matched_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomPerHeadStatic':
+            attn_out = answer_oracle_random_perhead_static_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomGlobalShared':
+            attn_out = answer_oracle_random_global_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerOracleRandomLayerShared':
+            attn_out = answer_oracle_random_layer_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerShareSumMinShared':
+            attn_out = answer_share_sum_min_shared_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'AnswerShareMeanMaxMinSharedLam1p00':
+            attn_out = answer_share_mean_max_min_shared_lam1p00_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.answer_oracle_config
+            )
+        elif self.attention_type == 'SelfIndexLongBenchTrueFixedFullKV':
+            attn_out = selfindex_longbench_true_fixed_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.selfindex_config
+            )
+        elif self.attention_type == 'SelfIndexSignExpFixedFullKV':
+            attn_out = selfindex_signexp_fixed_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.selfindex_config
+            )
+        elif self.attention_type == 'SignOnlyFullKV':
+            attn_out = signonly_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signonly_config
+            )
+        elif self.attention_type == 'SignOnlySelfIndexPaperMeanCenteredFullKV':
+            attn_out = signonly_selfindex_paper_mean_centered_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signonly_config
+            )
+        elif self.attention_type == 'SignOnlySelfIndexSourceMedianCenteredFullKV':
+            attn_out = signonly_selfindex_source_median_centered_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.signonly_config
+            )
+        elif self.attention_type == 'C25StaticMaskFullKV':
+            attn_out = c25_static_mask_fullkv_decode_attn(
+                query_states, key_states, value_states, layer_idx,
+                self.kv_cache, self.c25_static_config
+            )
         elif self.attention_type == 'RetroInfer':
             attn_out = retroinfer_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
         else:
@@ -303,10 +608,19 @@ class LlamaModel(LLM):
         hidden_states = hidden_states.to(next_device)
         self.position_ids = self.position_ids.to(next_device)
         self.cos_sin_cache = self.cos_sin_cache.to(next_device)
-        if self.attention_type == 'Full_Flash_Attn':
+        if self.attention_type in FLASH_CACHE_ATTN_TYPES:
             if hidden_states.shape[1] == 1:
                 self.kv_cache.batch_indices = self.kv_cache.batch_indices_dict[next_device]
                 self.kv_cache.valid_length = self.kv_cache.valid_length_dict[next_device]
+                if (
+                    self.attention_type in SIGNEXPGLOBAL_ATTN_TYPES
+                    or self.attention_type in QUEST_ATTN_TYPES
+                    or self.attention_type in EXACT_TOPK_ATTN_TYPES
+                    or self.attention_type in SELFINDEX_ATTN_TYPES
+                    or self.attention_type in SIGNONLY_ATTN_TYPES
+                    or self.attention_type in C25_STATIC_ATTN_TYPES
+                ):
+                    self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[next_device]
         elif self.attention_type == 'RetroInfer':
             if hidden_states.shape[1] == 1:
                 if isinstance(self.kv_cache, retroinfer_cache_gpu):

@@ -1,12 +1,30 @@
 import math
+import contextlib
 import torch
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_vectors, reorganize_vectors, gather_copy_cluster_and_concat_fuse, batch_gemm_softmax
+from budget_recorder import RetroSampleBudgetRecorder
 
 from .cache import KV_Cache
 from .kmeans import segment_k_means
 from flash_attn import flash_attn_with_kvcache
 from weighted_flash_decoding import weighted_flash_decoding
+
+
+@contextlib.contextmanager
+def _profile_stage(records: dict[str, float], name: str, enabled: bool, device):
+    if not enabled or not torch.cuda.is_available():
+        yield
+        return
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    try:
+        yield
+    finally:
+        end.record()
+        end.synchronize()
+        records[name] = records.get(name, 0.0) + float(start.elapsed_time(end))
 
 
 
@@ -62,12 +80,20 @@ class retroinfer_cache_gpu(KV_Cache):
         self.UPDATE_SEGMENT = 1024   # update segment size
         self.UPDATE_CENTROIDS = max(round(self.UPDATE_SEGMENT / (avg_cluster_size*8)) * 8, 8)  # must be divisible by 8
         self.UPDATE_NPROBE = max(round(self.UPDATE_CENTROIDS * retrieval_budget), 1)  # update retrieve zone size per segment
-        self.UPDATE_ES = max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)  # update estimation zone size per segment
+        self.UPDATE_ES = (
+            0
+            if float(estimation_budget) <= 0
+            else max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)
+        )  # update estimation zone size per segment
 
         self.BUILD_SEGMENT = 16384 if self.batch_size < 8 else 8192    # min length to build index when prefilling
         self.BUILD_CENTROIDS = max(round(self.BUILD_SEGMENT / (avg_cluster_size*8)) * 8, 8)  # must be divisible by 8
         self.BUILD_NPROBE = max(round(self.BUILD_CENTROIDS * retrieval_budget), 1)  # build retrieve zone size per segment
-        self.BUILD_ES = max(round(self.BUILD_CENTROIDS * estimation_budget), 1)  # build estimation zone size per segment
+        self.BUILD_ES = (
+            0
+            if float(estimation_budget) <= 0
+            else max(round(self.BUILD_CENTROIDS * estimation_budget), 1)
+        )  # build estimation zone size per segment
 
         # whether to build index when prefilling, update index when decoding
         self.input_length = self.max_length - max_new_length
@@ -268,6 +294,10 @@ class retroinfer_cache_gpu(KV_Cache):
         
         self.index_built = False
         self.attn_func = self.dense_attention
+        self.phase2sys2_profile = False
+        self.phase2sys2_latency_records = []
+        self.budget_recorder = None
+        self.current_decode_step = -1
     
 
     def pre_allocate_decision(self):
@@ -390,6 +420,39 @@ class retroinfer_cache_gpu(KV_Cache):
                 self.cluster_size[ldx] = self.cluster_size[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
                 self.cluster_size_cumsum[ldx] = self.cluster_size_cumsum[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
             self.allocate_computation_buffer()
+
+
+    def configure_budget_logging(
+        self,
+        *,
+        output_root: str,
+        dataset: str,
+        model_name: str,
+        attn_type: str,
+        sample_id: int,
+        prompt_tokens: int,
+        max_new_tokens: int,
+        extra: dict | None = None,
+    ):
+        self.budget_recorder = RetroSampleBudgetRecorder(
+            output_root=output_root,
+            dataset=dataset,
+            model_name=model_name,
+            attn_type=attn_type,
+            sample_id=sample_id,
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            extra={} if extra is None else dict(extra),
+        )
+        self.current_decode_step = -1
+
+
+    def finalize_budget_logging(self):
+        if self.budget_recorder is None:
+            return None
+        summary = self.budget_recorder.finalize()
+        self.budget_recorder = None
+        return summary
     
 
     def prefill_update_kv_cache(self, query_states, key_states, value_states, layer_idx, start_bdx): 
@@ -658,19 +721,36 @@ class retroinfer_cache_gpu(KV_Cache):
             layer_idx: layer index
             static_len: valid length of steady zone
         """
-        # append newly generated token
-        self.list_keys[layer_idx][:, :, static_len-1, :] = self.new_key_states[:, 0, :, :]
-        self.list_values[layer_idx][:, :, static_len-1, :] = self.new_value_states[:, 0, :, :]
-        self.new_key_states = None
-        self.new_value_states = None
+        profile_enabled = bool(getattr(self, "phase2sys2_profile", False))
+        stage_totals: dict[str, float] = {}
+        with _profile_stage(stage_totals, "decode_step_total_ms", profile_enabled, queries.device):
+            # append newly generated token
+            self.list_keys[layer_idx][:, :, static_len-1, :] = self.new_key_states[:, 0, :, :]
+            self.list_values[layer_idx][:, :, static_len-1, :] = self.new_value_states[:, 0, :, :]
+            self.new_key_states = None
+            self.new_value_states = None
 
-        # compute attention
-        self.valid_lengths.fill_(static_len)
-        attn_out = flash_attn_with_kvcache(
-                q=queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
-                k_cache=self.list_keys[layer_idx].view(self.batch_groups, self.list_stride, 1, self.head_dim),
-                v_cache=self.list_values[layer_idx].view(self.batch_groups, self.list_stride, 1, self.head_dim),
-                cache_seqlens=self.valid_lengths
+            # compute attention
+            self.valid_lengths.fill_(static_len)
+            with _profile_stage(stage_totals, "dense_flash_decode_ms", profile_enabled, queries.device):
+                attn_out = flash_attn_with_kvcache(
+                        q=queries.view(self.batch_groups, 1, self.group_size, self.head_dim),
+                        k_cache=self.list_keys[layer_idx].view(self.batch_groups, self.list_stride, 1, self.head_dim),
+                        v_cache=self.list_values[layer_idx].view(self.batch_groups, self.list_stride, 1, self.head_dim),
+                        cache_seqlens=self.valid_lengths
+                    )
+        if profile_enabled:
+            self.phase2sys2_latency_records.append(
+                {
+                    "method": "RetroInfer_gpu_only",
+                    "path": "dense_fallback",
+                    "layer_idx": int(layer_idx),
+                    "static_len": int(static_len),
+                    "n_centroids": int(self.n_centroids),
+                    "nprobe": int(self.nprobe),
+                    "es_cluster_num": int(self.es_cluster_num),
+                    **stage_totals,
+                }
             )
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
 
@@ -683,61 +763,159 @@ class retroinfer_cache_gpu(KV_Cache):
             layer_idx: layer index
             static_len: valid length of steady zone
         """
-        # append newly generated token to the steady zone
-        self.steady_zone_keys[layer_idx][:, :, static_len-1, :] = self.new_key_states[:, 0, :, :]
-        self.steady_zone_values[layer_idx][:, :, static_len-1, :] = self.new_value_states[:, 0, :, :]
-        self.new_key_states = None
-        self.new_value_states = None
-        
-        self.static_len_tensor.fill_(static_len)
+        profile_enabled = bool(getattr(self, "phase2sys2_profile", False))
+        stage_totals: dict[str, float] = {}
+        with _profile_stage(stage_totals, "decode_step_total_ms", profile_enabled, queries.device):
+            if layer_idx == 0:
+                self.current_decode_step += 1
 
-        # Softmax(QC^T) -> [batch_size*group_num, group_size, n_centroids]
-        batch_gemm_softmax(queries, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum, self.softmax_o,
-                           self.batch_groups, self.group_size, self.n_centroids, self.head_dim, self.RSQRT_DIM, 0)
-        torch.sum(self.softmax_o, dim=1, out=self.dist)  # Merge groups -> [batch_size*group_num, n_centroids]
-        self.dist.masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)  # mask empty clusters
-        torch.topk(self.dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True, out=(self.cV, self.cI))
+            # append newly generated token to the steady zone
+            self.steady_zone_keys[layer_idx][:, :, static_len-1, :] = self.new_key_states[:, 0, :, :]
+            self.steady_zone_values[layer_idx][:, :, static_len-1, :] = self.new_value_states[:, 0, :, :]
+            self.new_key_states = None
+            self.new_value_states = None
 
-        # estimation zone attention computation
-        if self.es_cluster_num > 0:
-            gather_copy_vectors(
-                self.centroids[layer_idx], self.es_centroids, 
-                self.value_sum[layer_idx], self.es_value_sum, 
-                self.cluster_size[layer_idx], self.es_cluster_size,
-                self.cI, self.batch_groups, self.n_centroids, self.es_cluster_num, 
-                self.max_compute_cluster_num, self.nprobe, self.es_cluster_num
+            self.static_len_tensor.fill_(static_len)
+
+            # Softmax(QC^T) -> [batch_size*group_num, group_size, n_centroids]
+            with _profile_stage(stage_totals, "selector_score_ms", profile_enabled, queries.device):
+                batch_gemm_softmax(queries, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum, self.softmax_o,
+                                   self.batch_groups, self.group_size, self.n_centroids, self.head_dim, self.RSQRT_DIM, 0)
+                torch.sum(self.softmax_o, dim=1, out=self.dist)  # Merge groups -> [batch_size*group_num, n_centroids]
+                self.dist.masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)  # mask empty clusters
+            with _profile_stage(stage_totals, "cluster_topk_ms", profile_enabled, queries.device):
+                torch.topk(self.dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True, out=(self.cV, self.cI))
+
+            # estimation zone attention computation
+            if self.es_cluster_num > 0:
+                with _profile_stage(stage_totals, "gather_concat_ms", profile_enabled, queries.device):
+                    gather_copy_vectors(
+                        self.centroids[layer_idx], self.es_centroids,
+                        self.value_sum[layer_idx], self.es_value_sum,
+                        self.cluster_size[layer_idx], self.es_cluster_size,
+                        self.cI, self.batch_groups, self.n_centroids, self.es_cluster_num,
+                        self.max_compute_cluster_num, self.nprobe, self.es_cluster_num
+                    )
+
+                with _profile_stage(stage_totals, "weighted_flash_decode_ms", profile_enabled, queries.device):
+                    es_out, es_lse = weighted_flash_decoding(
+                                        queries.view(self.batch_groups, 1, self.group_size, self.head_dim),
+                                        self.es_centroids,       # [batch_size*group_num, es_cluster_num, 1, dim]
+                                        self.es_value_sum,       # [batch_size*group_num, es_cluster_num, 1, dim]
+                                        self.es_cluster_size,    # [batch_size*group_num, 1, 1, es_cluster_num]
+                                        previous_out=None, previous_lse=None,
+                                        return_softmax_lse=True
+                                    )
+            else:
+                es_out, es_lse = None, None
+
+            # gather & copy keys & values to execution buffer
+            with _profile_stage(stage_totals, "gather_concat_ms", profile_enabled, queries.device):
+                gather_copy_cluster_and_concat_fuse(
+                    self.steady_zone_keys[layer_idx], self.list_keys[layer_idx], self.execution_buffer_keys,
+                    self.steady_zone_values[layer_idx], self.list_values[layer_idx], self.execution_buffer_values,
+                    self.cluster_size_cumsum[layer_idx], self.cI, self.valid_lengths,
+                    self.batch_groups, self.static_stride, self.list_stride, self.execution_stride,
+                    self.nprobe, self.nprobe_tensor, self.static_len_tensor
+                )
+
+            if self.budget_recorder is not None:
+                exact_group_counts = self.valid_lengths.detach().to("cpu", non_blocking=False).tolist()
+                exact_head_counts = []
+                for count in exact_group_counts:
+                    exact_head_counts.extend([int(count)] * self.group_size)
+
+                retrieval_cluster_ids = self.cI[:, :self.nprobe].detach().to(torch.int64)
+                retrieval_cluster_sizes = (
+                    self.cluster_size[layer_idx]
+                    .gather(1, retrieval_cluster_ids)
+                    .detach()
+                    .to(torch.int32)
+                    .to("cpu", non_blocking=False)
+                    .tolist()
+                )
+                retrieval_cluster_ids = retrieval_cluster_ids.to("cpu", non_blocking=False).tolist()
+
+                if self.es_cluster_num > 0:
+                    estimation_cluster_ids = self.cI[
+                        :, self.nprobe:self.nprobe + self.es_cluster_num
+                    ].detach().to(torch.int64)
+                    estimation_cluster_sizes = (
+                        self.cluster_size[layer_idx]
+                        .gather(1, estimation_cluster_ids)
+                        .detach()
+                        .to(torch.int32)
+                        .to("cpu", non_blocking=False)
+                        .tolist()
+                    )
+                    estimation_cluster_ids = estimation_cluster_ids.to("cpu", non_blocking=False).tolist()
+                    est_group_counts = (
+                        self.es_cluster_size.view(self.batch_groups, self.es_cluster_num)
+                        .sum(dim=-1)
+                        .detach()
+                        .to(torch.int32)
+                        .to("cpu", non_blocking=False)
+                        .tolist()
+                    )
+                else:
+                    estimation_cluster_ids = [[] for _ in range(self.batch_groups)]
+                    estimation_cluster_sizes = [[] for _ in range(self.batch_groups)]
+                    est_group_counts = [0 for _ in range(self.batch_groups)]
+                est_head_counts = []
+                for count in est_group_counts:
+                    est_head_counts.extend([int(count)] * self.group_size)
+
+                all_cluster_sizes = None
+                if self.current_decode_step == 1:
+                    all_cluster_sizes = (
+                        self.cluster_size[layer_idx]
+                        .detach()
+                        .to(torch.int32)
+                        .to("cpu", non_blocking=False)
+                        .tolist()
+                    )
+
+                self.budget_recorder.record(
+                    decode_step=self.current_decode_step,
+                    layer_idx=layer_idx,
+                    static_len=int(static_len),
+                    exact_head_counts=exact_head_counts,
+                    estimated_head_counts=est_head_counts,
+                    all_cluster_sizes_by_group=all_cluster_sizes,
+                    retrieval_cluster_ids_by_group=retrieval_cluster_ids,
+                    retrieval_cluster_sizes_by_group=retrieval_cluster_sizes,
+                    estimation_cluster_ids_by_group=estimation_cluster_ids,
+                    estimation_cluster_sizes_by_group=estimation_cluster_sizes,
+                    group_size=self.group_size,
+                    nprobe=self.nprobe,
+                    es_cluster_num=self.es_cluster_num,
+                )
+
+            # flash attention for retrieve and steady zone, merge the estimation zone results at the same time
+            with _profile_stage(stage_totals, "weighted_flash_decode_ms", profile_enabled, queries.device):
+                attn_out = weighted_flash_decoding(
+                    queries.view(self.batch_groups, 1, self.group_size, self.head_dim),
+                    self.execution_buffer_keys,    # (batch_size*group_num, execution_stride, 1, dim)
+                    self.execution_buffer_values,  # (batch_size*group_num, execution_stride, 1, dim)
+                    previous_out=es_out,
+                    previous_lse=es_lse,
+                    cache_seqlens=self.valid_lengths,
+                    return_softmax_lse=False
+                )
+        if profile_enabled:
+            self.phase2sys2_latency_records.append(
+                {
+                    "method": "RetroInfer_gpu_only",
+                    "path": "sparse",
+                    "decode_step": int(self.current_decode_step),
+                    "layer_idx": int(layer_idx),
+                    "static_len": int(static_len),
+                    "n_centroids": int(self.n_centroids),
+                    "nprobe": int(self.nprobe),
+                    "es_cluster_num": int(self.es_cluster_num),
+                    **stage_totals,
+                }
             )
-            
-            es_out, es_lse = weighted_flash_decoding(
-                                queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
-                                self.es_centroids,       # [batch_size*group_num, es_cluster_num, 1, dim]
-                                self.es_value_sum,       # [batch_size*group_num, es_cluster_num, 1, dim]
-                                self.es_cluster_size,    # [batch_size*group_num, 1, 1, es_cluster_num]
-                                previous_out=None, previous_lse=None,
-                                return_softmax_lse=True
-                            )
-        else:
-            es_out, es_lse = None, None
-
-        # gather & copy keys & values to execution buffer
-        gather_copy_cluster_and_concat_fuse(
-            self.steady_zone_keys[layer_idx], self.list_keys[layer_idx], self.execution_buffer_keys, 
-            self.steady_zone_values[layer_idx], self.list_values[layer_idx], self.execution_buffer_values,
-            self.cluster_size_cumsum[layer_idx], self.cI, self.valid_lengths, 
-            self.batch_groups, self.static_stride, self.list_stride, self.execution_stride, 
-            self.nprobe, self.nprobe_tensor, self.static_len_tensor
-        )
-        
-        # flash attention for retrieve and steady zone, merge the estimation zone results at the same time
-        attn_out = weighted_flash_decoding(
-            queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
-            self.execution_buffer_keys,    # (batch_size*group_num, execution_stride, 1, dim)
-            self.execution_buffer_values,  # (batch_size*group_num, execution_stride, 1, dim)
-            previous_out=es_out,
-            previous_lse=es_lse,
-            cache_seqlens=self.valid_lengths,
-            return_softmax_lse=False
-        )
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
     
 

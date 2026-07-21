@@ -2,6 +2,7 @@ import time
 import torch
 import flashinfer
 from termcolor import colored
+from visible_audit_recorder import VisibleTokenAuditRecorder
 
 
 class LLM:
@@ -164,6 +165,11 @@ class LLM:
     def inference(self, inputs_ids, do_sample=False, temperature=0.6, top_p=0.95, top_k=20, ignore_eos=True):
         outputs_ids = []    # multi iteration, multi request
         output_ids = []     # single iteration, multi request
+        self.last_generation_stop_reason = "max_new_tokens"
+        self.last_generation_eos_observed = False
+        self.last_generated_new_tokens = 0
+        self.last_generation_ignore_eos = bool(ignore_eos)
+        self.last_timing_summary = None
         
         # Prefilling
         print("Start prefilling ...")
@@ -199,20 +205,45 @@ class LLM:
             if not ignore_eos:
                 end_of_text |= (output_ids == eos_token)
                 if end_of_text.all():
+                    self.last_generation_stop_reason = "eos"
+                    self.last_generation_eos_observed = True
                     print(colored("All sequences have reached EOS token, stop decoding.", 'yellow'))
                     break
             outputs_ids.append(output_ids)
 
         decode_end = time.time()
+        generated_steps = max(0, len(outputs_ids) - 1)
         print(colored(
-            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / (len(outputs_ids) - 1), 2)} ms/step), "
-            f"Throughput: {round(self.batch_size * (len(outputs_ids) - 1) / (decode_end - decode_start), 2)} tokens/s",
+            f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / max(1, generated_steps), 2)} ms/step), "
+            f"Throughput: {round(self.batch_size * generated_steps / max(1e-12, decode_end - decode_start), 2)} tokens/s",
             'green'
         ))
 
         print(colored(f"End2End Latency: {round((prefill_end - prefill_start + decode_end - decode_start), 4)} s\n", 'green'))
+        self.last_timing_summary = {
+            "prefill_s": float(prefill_end - prefill_start),
+            "decode_s": float(decode_end - decode_start),
+            "end2end_s": float(prefill_end - prefill_start + decode_end - decode_start),
+            "decode_steps": int(generated_steps),
+            "generated_new_tokens": int(len(outputs_ids)),
+            "batch_size": int(self.batch_size),
+            "decode_tokens_per_s": float(self.batch_size * generated_steps / max(1e-12, decode_end - decode_start)),
+        }
         
-        outputs_ids = torch.cat(outputs_ids, dim=-1).tolist()
+        self.last_generated_new_tokens = len(outputs_ids)
+        outputs_ids_tensor = torch.cat(outputs_ids, dim=-1)
+        if not ignore_eos:
+            self.last_generation_eos_observed = bool(
+                self.last_generation_eos_observed
+                or (outputs_ids_tensor == self.tokenizer.eos_token_id).any().item()
+            )
+            if (
+                self.last_generation_stop_reason != "eos"
+                and self.last_generation_eos_observed
+                and self.last_generated_new_tokens < self.max_new_length
+            ):
+                self.last_generation_stop_reason = "eos"
+        outputs_ids = outputs_ids_tensor.tolist()
         
         return outputs_ids
 
@@ -226,7 +257,7 @@ class LLM:
             input_ids (torch.tensor): The input of LLM.
             attention_masks (torch.tensor): The attention masks of LLM.
             max_new_length (int): The maximum length of generated sequences.
-            attn_config (dict): The deoding attention configuration.
+            attn_config (dict): The decoding attention configuration.
             do_sample, temperature, top_p, top_k, ignore_eos: The sampling parameters.
             prefill_bsz (int): The batch size for prefill.
             prefill_method (str): The method for prefill, support full and xattn.
@@ -253,14 +284,199 @@ class LLM:
 
         print("Allocate GPU buffers and CPU pin memory ...")
         self.init_kv_cache(valid_start, attn_config)
+        self.last_budget_summary = None
+        self.last_topk_overlap_summary = None
+        self.last_selector_probe_summary = None
+        self.last_visible_audit_summary = None
+        self.last_full_selector_audit_summary = None
+        self.last_full_selector_probe_summary = None
+        budget_context = getattr(self, "budget_context", None)
+        if (
+            self.attention_type == "RetroInfer"
+            and budget_context is not None
+            and hasattr(self.kv_cache, "configure_budget_logging")
+        ):
+            self.kv_cache.configure_budget_logging(
+                output_root=budget_context["output_root"],
+                dataset=budget_context["dataset"],
+                model_name=budget_context["model_name"],
+                attn_type=budget_context["attn_type"],
+                sample_id=budget_context["sample_id"],
+                prompt_tokens=budget_context["prompt_tokens"],
+                max_new_tokens=max_new_length,
+                extra=budget_context.get("extra"),
+            )
+        topk_overlap_context = getattr(self, "topk_overlap_context", None)
+        if (
+            self.attention_type == "RetroInfer"
+            and topk_overlap_context is not None
+            and hasattr(self.kv_cache, "configure_topk_overlap_logging")
+        ):
+            self.kv_cache.configure_topk_overlap_logging(
+                output_root=topk_overlap_context["output_root"],
+                method_name=topk_overlap_context["method_name"],
+                dataset=topk_overlap_context["dataset"],
+                model_name=topk_overlap_context["model_name"],
+                sample_id=topk_overlap_context["sample_id"],
+                prompt_tokens=topk_overlap_context["prompt_tokens"],
+                max_new_tokens=max_new_length,
+                gen_keep=topk_overlap_context.get("gen_keep", 1024),
+                extra=topk_overlap_context.get("extra"),
+            )
+        selector_probe_context = getattr(self, "selector_probe_context", None)
+        if (
+            self.attention_type == "RetroInfer"
+            and selector_probe_context is not None
+            and hasattr(self.kv_cache, "configure_selector_probe_logging")
+        ):
+            self.kv_cache.configure_selector_probe_logging(
+                output_root=selector_probe_context["output_root"],
+                method_name=selector_probe_context["method_name"],
+                dataset=selector_probe_context["dataset"],
+                model_name=selector_probe_context["model_name"],
+                sample_id=selector_probe_context["sample_id"],
+                prompt_tokens=selector_probe_context["prompt_tokens"],
+                max_new_tokens=max_new_length,
+                signexp_bits=selector_probe_context.get("signexp_bits", [2, 3, 4]),
+                candidate_multipliers=selector_probe_context.get(
+                    "candidate_multipliers",
+                    [1.0, 2.0, 4.0],
+                ),
+                signexp_dtypes=selector_probe_context.get("signexp_dtypes", ["fp16"]),
+                gen_keep=selector_probe_context.get("gen_keep", 1024),
+                selector_lut_compare=selector_probe_context.get("selector_lut_compare", False),
+                selector_lut_group_sizes=selector_probe_context.get("selector_lut_group_sizes", [4, 8]),
+                selector_lut_methods=selector_probe_context.get(
+                    "selector_lut_methods",
+                    ["direct_ternary", "as"],
+                ),
+                selector_lut_timing_records=selector_probe_context.get(
+                    "selector_lut_timing_records",
+                    64,
+                ),
+                fixed_sink_keep=selector_probe_context.get("fixed_sink_keep", 0),
+                extra=selector_probe_context.get("extra"),
+            )
+        visible_audit_context = getattr(self, "visible_audit_context", None)
+        if visible_audit_context is not None:
+            if hasattr(self.kv_cache, "configure_visible_audit_logging"):
+                self.kv_cache.configure_visible_audit_logging(
+                    output_root=visible_audit_context["output_root"],
+                    method_name=visible_audit_context["method_name"],
+                    dataset=visible_audit_context["dataset"],
+                    model_name=visible_audit_context["model_name"],
+                    sample_id=visible_audit_context["sample_id"],
+                    prompt_tokens=visible_audit_context["prompt_tokens"],
+                    max_new_tokens=max_new_length,
+                    target_steps=visible_audit_context.get("target_steps", []),
+                    extra=visible_audit_context.get("extra"),
+                    store_token_details=visible_audit_context.get("store_token_details", True),
+                )
+            else:
+                self.kv_cache.visible_audit_recorder = VisibleTokenAuditRecorder(
+                    output_root=visible_audit_context["output_root"],
+                    method_name=visible_audit_context["method_name"],
+                    dataset=visible_audit_context["dataset"],
+                    model_name=visible_audit_context["model_name"],
+                    sample_id=visible_audit_context["sample_id"],
+                    prompt_tokens=visible_audit_context["prompt_tokens"],
+                    max_new_tokens=max_new_length,
+                    target_steps=visible_audit_context.get("target_steps", []),
+                    extra=visible_audit_context.get("extra", {}),
+                    store_token_details=visible_audit_context.get("store_token_details", True),
+                )
+        full_selector_audit_context = getattr(self, "full_selector_audit_context", None)
+        if (
+            self.attention_type == "Full_Flash_Attn"
+            and full_selector_audit_context is not None
+            and hasattr(self.kv_cache, "configure_full_selector_audit_logging")
+        ):
+            prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+            self.kv_cache.prompt_length_dict = {
+                device_idx: prompt_length.to(device_idx)
+                for device_idx in self.kv_cache.device_list
+            }
+            self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            self.kv_cache.configure_full_selector_audit_logging(
+                output_root=full_selector_audit_context["output_root"],
+                method_configs=full_selector_audit_context["method_configs"],
+                dataset=full_selector_audit_context["dataset"],
+                model_name=full_selector_audit_context["model_name"],
+                sample_id=full_selector_audit_context["sample_id"],
+                prompt_tokens=full_selector_audit_context["prompt_tokens"],
+                max_new_tokens=max_new_length,
+                target_steps=full_selector_audit_context.get("target_steps", []),
+                extra=full_selector_audit_context.get("extra"),
+                store_token_details=full_selector_audit_context.get("store_token_details", False),
+            )
+        full_selector_probe_context = getattr(self, "full_selector_probe_context", None)
+        if (
+            self.attention_type == "Full_Flash_Attn"
+            and full_selector_probe_context is not None
+            and hasattr(self.kv_cache, "configure_full_selector_probe_logging")
+        ):
+            prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+            self.kv_cache.prompt_length_dict = {
+                device_idx: prompt_length.to(device_idx)
+                for device_idx in self.kv_cache.device_list
+            }
+            self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            self.kv_cache.configure_full_selector_probe_logging(
+                output_root=full_selector_probe_context["output_root"],
+                method_name=full_selector_probe_context["method_name"],
+                dataset=full_selector_probe_context["dataset"],
+                model_name=full_selector_probe_context["model_name"],
+                sample_id=full_selector_probe_context["sample_id"],
+                prompt_tokens=full_selector_probe_context["prompt_tokens"],
+                max_new_tokens=max_new_length,
+                signexp_bits=full_selector_probe_context.get("signexp_bits", [2]),
+                candidate_multipliers=full_selector_probe_context.get("candidate_multipliers", [1.0]),
+                signexp_dtypes=full_selector_probe_context.get("signexp_dtypes", ["bf16"]),
+                gen_keep=full_selector_probe_context.get("gen_keep", 1024),
+                selector_lut_group_sizes=full_selector_probe_context.get("selector_lut_group_sizes", [8]),
+                selector_lut_methods=full_selector_probe_context.get("selector_lut_methods", ["as"]),
+                selector_lut_timing_records=full_selector_probe_context.get("selector_lut_timing_records", 0),
+                fixed_sink_keep=full_selector_probe_context.get("fixed_sink_keep", 4),
+                record_dense_signexp_selectors=full_selector_probe_context.get(
+                    "record_dense_signexp_selectors",
+                    True,
+                ),
+                retrieval_budget=full_selector_probe_context.get("retrieval_budget", 0.018),
+                extra=full_selector_probe_context.get("extra"),
+            )
+        c25_mass_dump_context = getattr(self, "c25_mass_dump_context", None)
+        if self.attention_type == "Full_Flash_Attn" and c25_mass_dump_context is not None:
+            prompt_length = torch.from_numpy(self.input_length - valid_start).to(torch.int32)
+            self.kv_cache.prompt_length_dict = {
+                device_idx: prompt_length.to(device_idx)
+                for device_idx in self.kv_cache.device_list
+            }
+            self.kv_cache.prompt_length = self.kv_cache.prompt_length_dict[self.layer_mapping[str(0)]]
+            self.kv_cache.c25_mass_dump_context = dict(c25_mass_dump_context)
 
         outputs = self.inference(
             inputs_ids, 
             do_sample=do_sample, 
             temperature=temperature, 
             top_p=top_p, 
-            top_k=top_k, 
+            top_k=top_k,
             ignore_eos=ignore_eos
         )
+
+        if hasattr(self.kv_cache, "finalize_budget_logging"):
+            self.last_budget_summary = self.kv_cache.finalize_budget_logging()
+        if hasattr(self.kv_cache, "finalize_topk_overlap_logging"):
+            self.last_topk_overlap_summary = self.kv_cache.finalize_topk_overlap_logging()
+        if hasattr(self.kv_cache, "finalize_selector_probe_logging"):
+            self.last_selector_probe_summary = self.kv_cache.finalize_selector_probe_logging()
+        if hasattr(self.kv_cache, "finalize_visible_audit_logging"):
+            self.last_visible_audit_summary = self.kv_cache.finalize_visible_audit_logging()
+        elif getattr(self.kv_cache, "visible_audit_recorder", None) is not None:
+            self.last_visible_audit_summary = self.kv_cache.visible_audit_recorder.finalize()
+            self.kv_cache.visible_audit_recorder = None
+        if hasattr(self.kv_cache, "finalize_full_selector_audit_logging"):
+            self.last_full_selector_audit_summary = self.kv_cache.finalize_full_selector_audit_logging()
+        if hasattr(self.kv_cache, "finalize_full_selector_probe_logging"):
+            self.last_full_selector_probe_summary = self.kv_cache.finalize_full_selector_probe_logging()
 
         return outputs
