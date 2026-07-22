@@ -1,5 +1,7 @@
 # RetroInfer 实验代码历史重建说明
 
+逐提交的修改内容、修改目的和算法影响详见 `HISTORY_COMMIT_DETAILS_zh.md`。
+
 ## 1. 这份仓库解决什么问题
 
 本目录把服务器上保留下来的独立 runner、原始 Git 提交和代码快照重建成可浏览的 Git 历史。
