@@ -1,10 +1,10 @@
-# RetroInfer 实验代码历史重建说明
+# SignExp / RetroInfer 实验代码历史说明
 
 逐提交的修改内容、修改目的和算法影响详见 `HISTORY_COMMIT_DETAILS_zh.md`。
 
 ## 1. 这份仓库解决什么问题
 
-本目录把服务器上保留下来的独立 runner、原始 Git 提交和代码快照重建成可浏览的 Git 历史。
+本仓库把研究过程中保留下来的独立 runner、原始 Git 提交和代码快照重建成可浏览的 Git 历史。
 
 目标是让以下问题可以直接通过 Git 回答：
 
@@ -13,7 +13,7 @@
 - 某个实验是否真正修改了代码，还是复用了已有 runner；
 - 当前 Sys7 稳定代码相对官方源码和早期实验分别改变了什么。
 
-原目录 `retroinfer_latest_stable_sys7` 没有被修改或提交。本目录是独立 worktree，适合直接用 VS Code 打开查看历史。
+公开仓库保留了上游基线、实验分支和标签，适合直接用 VS Code 或 Git 命令查看历史。重建节点的代码内容来自留存快照；没有原始 Git 元数据的节点使用按实验顺序生成的提交时间。
 
 ## 2. 可信度边界
 
@@ -131,7 +131,7 @@ git diff official-baseline..stable/sys7-20260622
 
 ## 8. VS Code 查看方法
 
-1. 用 VS Code 打开本目录 `retroinfer_experiment_history`。
+1. 用 VS Code 打开本仓库 `SignExp-Sparse-Attention`。
 2. 打开左侧“源代码管理”。
 3. 在提交图或文件 Timeline 中选择实验提交。
 4. 点击某个文件即可查看左右逐行差异。

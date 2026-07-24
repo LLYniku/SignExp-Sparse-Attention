@@ -408,6 +408,7 @@ FodyWeavers.xsd
 !.vscode/launch.json
 !.vscode/extensions.json
 *.code-workspace
+.DS_Store
 
 # Local History for Visual Studio Code
 .history/
@@ -432,6 +433,13 @@ benchmark/longbench/results/
 benchmark/ruler/data/synthetic/json/*.json
 benchmark/ruler/ruler_eval_result/
 benchmark/reasoning/outputs
+runs/
+reports_only/
+raw_results/
+visible_audit_raw/
+audit/
+.venv/
+*.so
 
 !benchmark/reasoning/data/**/*.jsonl
 !asserts/*.png

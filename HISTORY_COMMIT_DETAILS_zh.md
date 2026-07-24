@@ -69,7 +69,7 @@
 - **主要内容**：建立 SignExp shared/per-head selector、ExactTopK 对照、Quest native 对照、sink/generated 固定保留、预算补偿、Retro 默认预算匹配和完整的 visible/answer-mass 审计框架。C9 本轮另外加入 Exact/SignExp layer-max shared：一层所有 head 共用按 head 最大分数选出的 token。
 - **修改目的**：形成能在同一 Retro native runner 中公平比较多种 selector 的研究平台，并检验“共享候选、答案质量、总可见 attention mass”与最终生成得分之间的关系。
 - **重要边界**：这是 4 月 20 日到 C9 的累计代码快照。C2-C8 的报告仍在，但没有逐轮完整源码，不能可靠声称这 11,086 行中的某一行一定属于 C2、C3 或 C8。
-- **类型/影响**：核心算法平台 + 机制诊断。你的主方法 `SignExpGlobalSink4CompOptimized` 的关键实现从此节点进入可追踪历史。
+- **类型/影响**：核心算法平台 + 机制诊断。本项目主方法 `SignExpGlobalSink4CompOptimized` 的关键实现从此节点进入可追踪历史。
 
 ### 5. `777ce7a` / `exp/phase2c10`
 
@@ -353,7 +353,7 @@
 
 ## 10. 推荐学习顺序
 
-如果目标是理解你的 20-task 主算法，不必从 35 个提交逐个通读，建议按下面顺序：
+如果目标是理解本项目的 20-task 主算法，不必从 35 个提交逐个通读，建议按下面顺序：
 
 1. `official-baseline..exp/phase2c9`：先看 SignExp 平台第一次完整出现。
 2. `exp/phase2c9..exp/phase2c10`：理解 shared、layer-max、hybrid、support、IDF/halo 的候选规则。

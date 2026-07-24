@@ -19,20 +19,25 @@ from typing import Any
 import torch
 
 WORK = Path(__file__).resolve().parents[1]
-RUN = Path(os.environ.get("RUN", str(WORK.parent))).resolve()
+RUN = Path(os.environ.get("RUN", str(WORK / "runs" / "phase2sys7"))).resolve()
 PHASE2SYS3_RUN = Path(
     os.environ.get(
         "PHASE2SYS3_RUN",
-        "/workspace/clusterkv/icml_paper/icml_study/server_runs/selector_outputs/phase2sys3_signexp_custom_kernel_gpu7_20260620",
+        str(WORK / "runs" / "phase2sys3"),
     )
 ).resolve()
 REPORT = RUN / "reports_only"
 TABLE_DIR = REPORT / "results_tables"
 RAW = RUN / "raw_results"
 AUDIT_RAW = RUN / "visible_audit_raw"
-MODEL_PATH = "/models/Llama-3.1-8B-Instruct"
-MODEL_SLUG = "llama-3.1-8b"
+MODEL_PATH = os.environ.get("MODEL_PATH", "meta-llama/Llama-3.1-8B-Instruct")
+MODEL_SLUG = os.environ.get("MODEL_SLUG", "llama-3.1-8b")
 LOCAL_LONGBENCH_ROOT = Path(os.environ.get("LONGBENCH_LOCAL_ROOT", "/workspace/datasets/longbench/data"))
+EXPECTED_PHYSICAL_GPU = os.environ.get(
+    "SIGNEXP_PHYSICAL_GPU",
+    os.environ.get("PHASE2SYS7_PHYSICAL_GPU", ""),
+)
+GPU_LABEL = os.environ.get("SIGNEXP_GPU_LABEL", "visible_cuda0")
 
 sys.path.insert(0, str(WORK))
 
@@ -176,11 +181,13 @@ def sha_json(obj: Any) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def assert_gpu7_visible() -> None:
+def assert_single_gpu_visible() -> None:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    allowed = os.environ.get("PHASE2SYS7_PHYSICAL_GPU", "")
-    if visible != "7" or allowed not in {"", "7"}:
-        raise RuntimeError(f"GPU constraint violated: CUDA_VISIBLE_DEVICES={visible!r}, PHASE2SYS7_PHYSICAL_GPU={allowed!r}")
+    if EXPECTED_PHYSICAL_GPU and visible != EXPECTED_PHYSICAL_GPU:
+        raise RuntimeError(
+            "GPU constraint violated: "
+            f"CUDA_VISIBLE_DEVICES={visible!r}, expected={EXPECTED_PHYSICAL_GPU!r}"
+        )
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError(f"Expected exactly one visible CUDA device, got {torch.cuda.device_count()}")
 
@@ -377,7 +384,7 @@ def run_generation(
         "gen_len": int(max_new_tokens),
         "dtype": "bf16",
         "batch_size": int(input_ids.shape[0]),
-        "gpu": "physical_gpu7_visible_cuda0",
+        "gpu": GPU_LABEL,
         "wall_s": float(ended - started),
         "peak_gpu_mem_gb": peak_gb,
         "timing": timing,
@@ -446,7 +453,7 @@ def compare_audits(ref_path: str | None, fast_path: str | None) -> dict[str, Any
 
 def run_parity(args: argparse.Namespace) -> None:
     ensure_dirs()
-    assert_gpu7_visible()
+    assert_single_gpu_visible()
     dataset2prompt = load_longbench_config("dataset2prompt.json")
     dataset2maxlen = load_longbench_config("dataset2maxlen.json")
     llm = load_llm()
@@ -592,7 +599,7 @@ def _cuda_event_ms(fn, *, warmups: int = 5, repeats: int = 20) -> float:
 
 def run_kernel_numeric(args: argparse.Namespace) -> None:
     ensure_dirs()
-    assert_gpu7_visible()
+    assert_single_gpu_visible()
     torch.manual_seed(20260620)
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
@@ -1677,7 +1684,7 @@ def run_kernel_numeric(args: argparse.Namespace) -> None:
 
 def run_e2e(args: argparse.Namespace) -> None:
     ensure_dirs()
-    assert_gpu7_visible()
+    assert_single_gpu_visible()
     llm = load_llm(max_length=max(max(args.context_lens) + args.gen_len + 8, 130000))
     try:
         for context_len in args.context_lens:
@@ -1713,7 +1720,7 @@ def run_e2e(args: argparse.Namespace) -> None:
                         "gen_len": int(args.gen_len),
                         "dtype": "bf16",
                         "batch_size": 1,
-                        "gpu": "physical_gpu7_visible_cuda0",
+                        "gpu": GPU_LABEL,
                         "error": repr(exc),
                         "traceback": traceback.format_exc(),
                         "profile_stages": bool(args.profile_stages),
@@ -1827,7 +1834,7 @@ def write_e2e_tables() -> None:
                     "gen_len": obj.get("gen_len", ""),
                     "batch_size": obj.get("batch_size", ""),
                     "dtype": obj.get("dtype", "bf16"),
-                    "gpu": obj.get("gpu", "physical_gpu7_visible_cuda0"),
+                    "gpu": obj.get("gpu", GPU_LABEL),
                     "prefill_ms": prefill_s * 1000.0 if status == "ok" else "",
                     "decode_ms": decode_ms,
                     "decode_total_ms": decode_ms,
@@ -2224,8 +2231,10 @@ def write_environment_table() -> None:
             ["nvidia-smi", "--query-gpu=index,name,driver_version", "--format=csv,noheader,nounits"],
             text=True,
         )
-        gpu7 = [line for line in out.strip().splitlines() if line.startswith("7,")]
-        driver = gpu7[0].split(",")[-1].strip() if gpu7 else ""
+        lines = out.strip().splitlines()
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+        selected = [line for line in lines if visible.isdigit() and line.startswith(f"{visible},")]
+        driver = (selected[0] if selected else lines[0]).split(",")[-1].strip() if lines else ""
     except Exception:
         pass
     row = {
@@ -2548,7 +2557,7 @@ def write_reports() -> None:
         "run_id": RUN.name,
         "status": run_status,
         "paper_ready_candidate": run_status == "paper_ready_candidate",
-        "gpu": "physical_gpu7_only",
+        "gpu": GPU_LABEL,
         "python": sys.executable,
         "paper_candidate_parity_pass_any": paper_candidate_parity_pass,
         "paper_candidate_parity_pass_all_completed": all_paper_candidates_parity_pass,
@@ -2675,7 +2684,7 @@ def write_reports() -> None:
         "# Retro/SignExp Fairness Audit",
         "",
         "- 所有已完成吞吐实验固定 `CUDA_VISIBLE_DEVICES=7`，Python 内部仅 `cuda:0`。",
-        "- 模型固定 `/models/Llama-3.1-8B-Instruct`，dtype 固定 bf16，batch_size=1，ignore_eos=true。",
+        f"- 模型固定 `{MODEL_PATH}`，dtype 固定 bf16，batch_size=1，ignore_eos=true。",
         "- synthetic throughput 使用相同 token ids；真实 parity 使用本地 LongBench qasper/hotpotqa/triviaqa 指定样本。",
         "- SYS2/SYS3 baseline 行只在同 GPU7 同脚本口径下复用，并在 notes 标注；SYS7 custom 方法来自本轮 raw_results。",
         "- `custom_union_refscore` 不改变 score/topk 语义，只改变 union 实现；candidate M<100 和 block top-M 不混入 paper-ready 主结论。",
@@ -2718,13 +2727,13 @@ def write_reports() -> None:
     commands = [
         "# Commands And Env",
         "",
-        "- Python: `/tmp/retroinfer-venv-ssp/bin/python`",
-        "- GPU: `CUDA_VISIBLE_DEVICES=7`",
+        f"- Python: `{sys.executable}`",
+        f"- GPU: `CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '<single-gpu-id>')}`",
         "- 关键命令：",
-        "  - `CUDA_VISIBLE_DEVICES=7 PHASE2SYS7_PHYSICAL_GPU=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys7_system_eval.py kernel_numeric --context-lens 16384,32768`",
-        "  - `CUDA_VISIBLE_DEVICES=7 PHASE2SYS7_PHYSICAL_GPU=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys7_system_eval.py parity --parity-gen-len 32`",
-        "  - `CUDA_VISIBLE_DEVICES=7 PHASE2SYS7_PHYSICAL_GPU=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys7_system_eval.py e2e --context-lens 16384,32768 --gen-len 100`",
-        "  - `CUDA_VISIBLE_DEVICES=7 PHASE2SYS7_PHYSICAL_GPU=7 /tmp/retroinfer-venv-ssp/bin/python scripts/phase2sys7_system_eval.py reports`",
+        "  - `python scripts/phase2sys7_system_eval.py kernel_numeric --context-lens 16384,32768`",
+        "  - `python scripts/phase2sys7_system_eval.py parity --parity-gen-len 32`",
+        "  - `python scripts/phase2sys7_system_eval.py e2e --context-lens 16384,32768 --gen-len 100`",
+        "  - `python scripts/phase2sys7_system_eval.py reports`",
     ]
     for path, lines in [
         (REPORT / "CODE_CHANGELOG_zh.md", changelog),
@@ -2982,7 +2991,7 @@ def main() -> None:
     elif args.mode == "reports":
         write_reports()
     elif args.mode == "env":
-        assert_gpu7_visible()
+        assert_single_gpu_visible()
         write_environment_table()
 
 

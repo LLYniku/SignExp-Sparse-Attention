@@ -1,13 +1,13 @@
 # Support
 
-## How to file issues and get help  
+This is a personal research project maintained on a best-effort basis.
 
-This project uses GitHub Issues to track bugs and feature requests. Please search the existing 
-issues before filing new issues to avoid duplicates.  For new issues, file your bug or 
-feature request as a new Issue.
+- Read the setup and usage notes in [README.md](README.md).
+- Search existing [GitHub issues](https://github.com/LLYniku/SignExp-Sparse-Attention/issues)
+  before opening a new bug report or feature request.
+- Include the commit, GPU, CUDA/PyTorch versions, model, dtype, context length,
+  attention type, backend, and a minimal reproduction command.
 
-For help and questions about using this project, please refer the [document](./README.md).
-
-## Microsoft Support Policy  
-
-Support for this **PROJECT or PRODUCT** is limited to the resources listed above.
+Questions about the upstream RetroInfer implementation should be checked against
+the [Microsoft RetrievalAttention repository](https://github.com/microsoft/RetrievalAttention).
+Microsoft does not provide support for this derivative fork.

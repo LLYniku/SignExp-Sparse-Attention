@@ -79,9 +79,36 @@ if __name__ == "__main__":
     max_len = input_len + gen_len
     print(colored(f"Input length: {input_len}, Gen length: {gen_len}", 'yellow'))
 
-    attn_config = generate_config(model_name, input_len, attn_type, 
-                                  float(args.retrieval_budget), float(args.estimation_budget), float(args.cache_ratio),
-                                  args.use_cuda_graph, args.gpu_only)
+    attn_config = generate_config(
+        model_name,
+        input_len,
+        attn_type,
+        retrieval_budget=float(args.retrieval_budget),
+        estimation_budget=float(args.estimation_budget),
+        cache_ratio=float(args.cache_ratio),
+        use_cuda_graph=args.use_cuda_graph,
+        gpu_only=args.gpu_only,
+        force_sparse_short_input=args.force_sparse_short_input,
+        signexp_keep_bits=args.signexp_keep_bits,
+        signexp_gen_keep=args.signexp_gen_keep,
+        quest_chunk_size=args.quest_chunk_size,
+        quest_gen_keep=args.quest_gen_keep,
+        retro_default_budget_match=args.retro_default_budget_match,
+        c21_selector_rule=args.c21_selector_rule,
+        c21_selector_alpha=args.c21_selector_alpha,
+        c21_selector_beta=args.c21_selector_beta,
+        c21_selector_gamma=args.c21_selector_gamma,
+        c21_selector_anchor_frac=args.c21_selector_anchor_frac,
+        c21_selector_halo_width=args.c21_selector_halo_width,
+        c21_selector_use_idf=args.c21_selector_use_idf,
+        c21_signexp_score_mode=args.c21_signexp_score_mode,
+        signexp_fast_backend=args.signexp_fast_backend,
+        phase2sys1_profile=args.phase2sys1_profile,
+        answer_oracle_random_seed=args.answer_oracle_random_seed,
+        selfindex_normalize=args.selfindex_normalize,
+        selfindex_full_precision_tokens=args.selfindex_full_precision_tokens,
+        c25_selection_file=args.c25_selection_file,
+    )
     llm = load_model(model_name, max_len, dtype, device, tokenizer)
 
     out = llm.generate(
